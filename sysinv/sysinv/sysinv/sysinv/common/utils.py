@@ -2928,6 +2928,19 @@ def is_aio_simplex_system(dbapi):
             system.system_mode == constants.SYSTEM_MODE_SIMPLEX)
 
 
+def is_simplex_to_duplex_migration(dbapi):
+    """True while an AIO-SX to AIO-DX migration is in progress.
+
+    The migration sets the simplex_to_duplex_migration (or -direct)
+    capability at "system modify -m duplex" and it is cleared once
+    controller-0 is unlocked in duplex, so it spans the whole conversion
+    window - unlike system_mode, which flips away from simplex mid-window.
+    """
+    system = dbapi.isystem_get_one()
+    return bool(system.capabilities.get('simplex_to_duplex_migration') or
+                system.capabilities.get('simplex_to_duplex-direct_migration'))
+
+
 def is_aio_duplex_system(dbapi):
     system = dbapi.isystem_get_one()
     return (system.system_type == constants.TIS_AIO_BUILD and

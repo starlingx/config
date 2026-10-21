@@ -174,6 +174,10 @@ def get_cluster_endpoints_from_db(dbapi, port=ETCD_SERVICE_PORT):
     etcd cluster. The fixed instances are addressed by their per-controller
     cluster-host unit IPs; the floating instance uses the floating IP.
 
+    A fixed member's address that does not exist is left out: controller-1
+    during an SX to DX conversion, or a deleted controller. A missing
+    floating address, or any other lookup error, is raised.
+
     :param dbapi: the database api reference used to resolve addresses.
     :param port: etcd client service port.
     :returns: list of ``https://<addr>:<port>`` endpoint URLs, with IPv6
@@ -185,11 +189,15 @@ def get_cluster_endpoints_from_db(dbapi, port=ETCD_SERVICE_PORT):
         return utils.get_primary_address_by_name(
             dbapi, name, constants.NETWORK_TYPE_CLUSTER_HOST, True).address
 
-    addresses = [
-        _address(constants.CONTROLLER_0_HOSTNAME),
-        _address(constants.CONTROLLER_1_HOSTNAME),
-        _address(constants.CONTROLLER_HOSTNAME),
-    ]
+    addresses = []
+    for hostname in (constants.CONTROLLER_0_HOSTNAME,
+                     constants.CONTROLLER_1_HOSTNAME):
+        try:
+            addresses.append(_address(hostname))
+        except exception.AddressNotFoundByName:
+            LOG.debug("No cluster-host address for %s, leaving it out of "
+                      "the etcd endpoint list", hostname)
+    addresses.append(_address(constants.CONTROLLER_HOSTNAME))
 
     return [
         "https://%s:%s" % (utils.format_url_address(address), port)
@@ -530,6 +538,8 @@ ETCD_HEALTH_POLL_INTERVAL = 5  # seconds
 # alone; duplex and standard run fixed-0, fixed-1 and the floating member.
 ETCD_MEMBERS_SIMPLEX = 1
 ETCD_MEMBERS_DUPLEX = 3
+# Joined controllers needed before an etcd learner is promoted.
+ETCD_PROMOTION_MIN_CONTROLLERS = 2
 
 # etcd's own default for --max-learners. Members are therefore added,
 # started and promoted one at a time; registering two learners together
