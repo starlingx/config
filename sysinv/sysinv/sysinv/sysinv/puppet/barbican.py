@@ -1,12 +1,18 @@
 #
-# Copyright (c) 2018-2023 Wind River Systems, Inc.
+# Copyright (c) 2018-2023, 2026 Wind River Systems, Inc.
 #
 # SPDX-License-Identifier: Apache-2.0
 #
 
+from cryptography.fernet import Fernet
+import keyring
+from oslo_log import log as logging
+
 from sysinv.common import constants
 from sysinv.puppet import openstack
 from sysinv.common import utils
+
+LOG = logging.getLogger(__name__)
 
 
 class BarbicanPuppet(openstack.OpenstackBasePuppet):
@@ -14,6 +20,12 @@ class BarbicanPuppet(openstack.OpenstackBasePuppet):
 
     SERVICE_NAME = 'barbican'
     SERVICE_PORT = 9311
+
+    # Keyring entry holding the SimpleCrypto key-encryption key. barbican
+    # wraps every project KEK with this value, so it must stay stable for
+    # the life of the system: a new value makes every stored secret
+    # undecryptable. It is therefore persisted, not regenerated.
+    KEK_KEYRING_USER = 'simple_crypto_kek'
 
     def get_static_config(self):
         dbuser = self._get_database_username(self.SERVICE_NAME)
@@ -38,7 +50,39 @@ class BarbicanPuppet(openstack.OpenstackBasePuppet):
 
             'barbican::keystone::auth::password': kspass,
             'barbican::keystone::authtoken::password': kspass,
+
+            # Read by openstack::barbican on every controller, and by the
+            # bootstrap barbican.conf template on the first controller.
+            'openstack::barbican::params::simple_crypto_kek':
+                self._get_simple_crypto_kek(),
         }
+
+    def _get_simple_crypto_kek(self):
+        """Return this system's SimpleCrypto KEK, generating it once.
+
+        Without a configured KEK, barbican falls back to the placeholder
+        published in its own source, which is the same on every
+        deployment. Generate a per-system Fernet key instead and keep it
+        in the keyring, which is carried forward across upgrades, so that
+        regenerating hieradata never invalidates stored secrets.
+        """
+        kek = keyring.get_password(self.SERVICE_NAME, self.KEK_KEYRING_USER)
+        if kek:
+            return kek
+        return self._generate_simple_crypto_kek()
+
+    @utils.synchronized('barbican-simple-crypto-kek')
+    def _generate_simple_crypto_kek(self):
+        # The conductor regenerates hieradata from several threads, and
+        # sysinv-puppet can run beside it. Read the keyring again under
+        # the lock so that only the first caller generates the key and
+        # every other caller returns the stored one.
+        kek = keyring.get_password(self.SERVICE_NAME, self.KEK_KEYRING_USER)
+        if not kek:
+            kek = Fernet.generate_key().decode()
+            keyring.set_password(self.SERVICE_NAME, self.KEK_KEYRING_USER, kek)
+            LOG.info("Generated the barbican SimpleCrypto KEK")
+        return kek
 
     def get_system_config(self):
         ksuser = self._get_service_user_name(self.SERVICE_NAME)
@@ -83,6 +127,14 @@ class BarbicanPuppet(openstack.OpenstackBasePuppet):
         config = {
             'barbican::db::database_connection':
                 self._format_database_connection(self.SERVICE_NAME),
+
+            # Also emitted here, not only in secure_static.yaml: an upgrade
+            # copies secure_static.yaml forward from the old release and
+            # never regenerates it, while secure_system.yaml is rebuilt for
+            # the new release by "sysinv-puppet create-system-config" at
+            # deploy start. Both read the same keyring value.
+            'openstack::barbican::params::simple_crypto_kek':
+                self._get_simple_crypto_kek(),
         }
 
         return config
