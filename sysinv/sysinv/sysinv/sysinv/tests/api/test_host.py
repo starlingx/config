@@ -899,14 +899,15 @@ class TestPostKubeUpgrades(TestHost):
         # versions. 'second' must have older version since we upgrade
         # 'first' first. This is further complicated by K8S version skew
         # policy since we can update controllers multiple times before
-        # updating kubelet.
+        # updating kubelet. The lagging control plane is two minors behind
+        # the leader's next target (42 - 40), which exceeds the +/-1 policy.
         self.kube_get_control_plane_versions_result = {
             'controller-0': 'v1.41.2',
-            'controller-1': 'v1.41.1',
-            'worker-0': 'v1.41.1'}
+            'controller-1': 'v1.40.1',
+            'worker-0': 'v1.40.1'}
 
         # Upgrade the control plane
-        # update second control-plane before updating first control plane again
+        # update lagging control-plane before updating first control plane again
         result = self.post_json(
             '/ihosts/controller-0/kube_upgrade_control_plane',
             {}, headers={'User-Agent': 'sysinv-test'},
@@ -916,7 +917,122 @@ class TestPostKubeUpgrades(TestHost):
         self.assertEqual(result.content_type, 'application/json')
         self.assertEqual(http_client.BAD_REQUEST, result.status_int)
         self.assertTrue(result.json['error_message'])
-        self.assertIn("Update second control-plane before updating first",
+        self.assertIn("Update the lagging control-plane(s) before updating "
+                      "the most advanced control plane again",
+                      result.json['error_message'])
+
+    def test_kube_upgrade_control_plane_lagging_within_skew(self):
+        # Test upgrading the most advanced control plane while another
+        # control plane lags behind by no more than one minor version
+
+        # Create controller-0
+        c0 = self._create_controller_0(
+            invprovision=constants.PROVISIONED,
+            administrative=constants.ADMIN_UNLOCKED,
+            operational=constants.OPERATIONAL_ENABLED,
+            availability=constants.AVAILABILITY_ONLINE)
+
+        # Create the upgrade
+        dbutils.create_test_kube_upgrade(
+            from_version='v1.42.1',
+            to_version='v1.42.2',
+            state=kubernetes.KUBE_UPGRADING_KUBELETS,
+        )
+
+        # controller-0 leads; controller-1 is one minor behind the leader's
+        # next target (42 - 41), which is within the +/-1 policy
+        self.kube_get_control_plane_versions_result = {
+            'controller-0': 'v1.41.2',
+            'controller-1': 'v1.41.1',
+            'worker-0': 'v1.41.1'}
+
+        # Upgrade the control plane
+        result = self.post_json(
+            '/ihosts/controller-0/kube_upgrade_control_plane',
+            {}, headers={'User-Agent': 'sysinv-test'})
+
+        # Verify the host was returned
+        self.assertEqual(result.json['hostname'], 'controller-0')
+
+        # Verify the control plane was upgraded
+        self.fake_conductor_api.kube_upgrade_control_plane.\
+            assert_called_with(mock.ANY, c0.uuid)
+
+    def test_kube_upgrade_control_plane_multiplex_lagging_within_skew(self):
+        # Test upgrading the most advanced control plane on a multiplex
+        # system where several control planes lag by one minor version
+
+        # Create controller-0
+        c0 = self._create_controller_0(
+            invprovision=constants.PROVISIONED,
+            administrative=constants.ADMIN_UNLOCKED,
+            operational=constants.OPERATIONAL_ENABLED,
+            availability=constants.AVAILABILITY_ONLINE)
+
+        # Create the upgrade
+        dbutils.create_test_kube_upgrade(
+            from_version='v1.42.1',
+            to_version='v1.42.2',
+            state=kubernetes.KUBE_UPGRADING_KUBELETS,
+        )
+
+        # Every lagging control plane is within one minor of the target
+        self.kube_get_control_plane_versions_result = {
+            'controller-0': 'v1.41.2',
+            'controller-1': 'v1.41.1',
+            'controller-2': 'v1.41.1',
+            'worker-0': 'v1.41.1'}
+
+        # Upgrade the control plane
+        result = self.post_json(
+            '/ihosts/controller-0/kube_upgrade_control_plane',
+            {}, headers={'User-Agent': 'sysinv-test'})
+
+        # Verify the host was returned
+        self.assertEqual(result.json['hostname'], 'controller-0')
+
+        # Verify the control plane was upgraded
+        self.fake_conductor_api.kube_upgrade_control_plane.\
+            assert_called_with(mock.ANY, c0.uuid)
+
+    def test_kube_upgrade_control_plane_multiplex_lagging_exceeds_skew(self):
+        # Test upgrading the most advanced control plane on a multiplex
+        # system is rejected when any one control plane lags too far behind
+
+        # Create controller-0
+        self._create_controller_0(
+            invprovision=constants.PROVISIONED,
+            administrative=constants.ADMIN_UNLOCKED,
+            operational=constants.OPERATIONAL_ENABLED,
+            availability=constants.AVAILABILITY_ONLINE)
+
+        # Create the upgrade
+        dbutils.create_test_kube_upgrade(
+            from_version='v1.42.1',
+            to_version='v1.42.2',
+            state=kubernetes.KUBE_UPGRADING_KUBELETS,
+        )
+
+        # controller-1 is within skew, but controller-2 is two minors behind
+        # the leader's next target (42 - 40), so the upgrade must be blocked
+        self.kube_get_control_plane_versions_result = {
+            'controller-0': 'v1.41.2',
+            'controller-1': 'v1.41.1',
+            'controller-2': 'v1.40.1',
+            'worker-0': 'v1.41.1'}
+
+        # Upgrade the control plane
+        result = self.post_json(
+            '/ihosts/controller-0/kube_upgrade_control_plane',
+            {}, headers={'User-Agent': 'sysinv-test'},
+            expect_errors=True)
+
+        # Verify the failure
+        self.assertEqual(result.content_type, 'application/json')
+        self.assertEqual(http_client.BAD_REQUEST, result.status_int)
+        self.assertTrue(result.json['error_message'])
+        self.assertIn("Update the lagging control-plane(s) before updating "
+                      "the most advanced control plane again",
                       result.json['error_message'])
 
     def test_kube_upgrade_control_plane_wrong_personality(self):
