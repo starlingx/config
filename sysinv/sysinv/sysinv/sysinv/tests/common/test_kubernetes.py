@@ -1034,6 +1034,52 @@ class TestKubeOperator(base.TestCase):
         result = self.kube_operator.kubelet_version_skew('v1.42.1', 'v1.26.0')
         assert result == 16
 
+    def test_control_plane_version_skew(self):
+
+        # same minor version, patch differences are ignored
+        result = self.kube_operator.control_plane_version_skew('v1.42.3',
+                                                               'v1.42.0')
+        assert result == 0
+
+        # leader one minor ahead of the lagging control plane, i.e., 43 - 42
+        result = self.kube_operator.control_plane_version_skew('v1.43.1',
+                                                               'v1.42.0')
+        assert result == 1
+
+        # leader two minors ahead of the lagging control plane, i.e., 44 - 42
+        result = self.kube_operator.control_plane_version_skew('v1.44.0',
+                                                               'v1.42.7')
+        assert result == 2
+
+        # lagging control plane is the newer one
+        result = self.kube_operator.control_plane_version_skew('v1.42.1',
+                                                               'v1.43.1')
+        assert result == -1
+
+        # no leading 'v'
+        result = self.kube_operator.control_plane_version_skew('1.43.2',
+                                                               '1.42.1')
+        assert result == 1
+
+        # major version change always exceeds the minor tolerance
+        result = self.kube_operator.control_plane_version_skew('v2.0.0',
+                                                               'v1.42.1')
+        assert result == 58
+
+    def test_control_plane_version_skew_invalid(self):
+
+        # missing newer_version
+        self.assertRaisesRegex(ValueError,
+                               "Invalid kubelet version skew input",
+                               self.kube_operator.control_plane_version_skew,
+                               None, 'v1.43.1')
+
+        # invalid older_version
+        self.assertRaisesRegex(ValueError,
+                               "Invalid kubelet version skew input",
+                               self.kube_operator.control_plane_version_skew,
+                               'v1.43.1', 'v1')
+
     def test_kubelet_version_skew_invalid(self):
 
         self.list_node_result = self.single_node_result

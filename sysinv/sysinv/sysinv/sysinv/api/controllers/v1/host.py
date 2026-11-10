@@ -7155,15 +7155,25 @@ class HostController(rest.RestController):
                         "Update kubelet on %s before updating control plane "
                         "again." % old_hosts))
 
-            # Evaluate control-plane version skew. Prevent kubeadm upgrade of
-            # first master unless all control-planes are the same version.
-            # The client and server will exceed minor version skew of +/- 1.
+            # Evaluate control-plane version skew. The most-advanced control
+            # plane may be at most one minor version ahead of the
+            # least-advanced one. This generalises the previous two-controller
+            # "all control-planes must be equal" rule to an arbitrary number
+            # of controllers (simplex through multiplex): advancing the leader
+            # is blocked only when a lagging control plane has not yet caught
+            # up to within one minor of the leader's new target version.
             if is_first and not all_equal:
-                LOG.error("Kubernetes minor version skew exceeds +/-1 tolerance. "
-                          "second control-plane upgrade %s is mandatory.")
-                raise wsme.exc.ClientSideError(_(
-                    "Update second control-plane before updating first "
-                    "control plane again."))
+                min_cp_version = min(cp_versions.values(), key=LooseVersion)
+                cp_skew = self._kube_operator.control_plane_version_skew(
+                    kubeadm_version, min_cp_version)
+                if cp_skew > 1:
+                    LOG.error(
+                        "Kubernetes control-plane minor version skew %d "
+                        "exceeds +/-1 tolerance; a lagging control-plane "
+                        "upgrade is mandatory." % cp_skew)
+                    raise wsme.exc.ClientSideError(_(
+                        "Update the lagging control-plane(s) before updating "
+                        "the most advanced control plane again."))
 
         # Check the existing control plane version
         if cp_version == kube_upgrade_obj.to_version:

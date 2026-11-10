@@ -2077,6 +2077,24 @@ class KubeOperator(object):
         )
         return skew
 
+    def control_plane_version_skew(self, newer_version, older_version):
+        """Integer minor-version skew between two control-plane versions.
+
+        Positive when newer_version is ahead of older_version. Reuses the
+        same scaled major.minor representation as kubelet_version_skew (major
+        scaled by 100 so a major bump always exceeds the minor tolerance).
+
+        Used to enforce the control-plane skew policy across an arbitrary
+        number of controllers (simplex through multiplex): the most-advanced
+        control plane may be at most one minor ahead of the least-advanced
+        control plane.
+
+        :param newer_version: the more-advanced control-plane K8S version
+        :param older_version: the less-advanced control-plane K8S version
+        :return: integer minor-version skew (newer minus older)
+        """
+        return self.kubelet_version_skew(newer_version, older_version)
+
     def kube_get_higher_patch_version(self, current_version, target_version):
         """Returns the list of all k8s "v<major>.<minor>.<patch>"
         versions that are greater than the current_version and up

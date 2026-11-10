@@ -6557,6 +6557,126 @@ class ManagerTestCase(base.DbTestCase):
         updated_upgrade = self.dbapi.kube_upgrade_get_one()
         self.assertEqual(updated_upgrade.state, kubernetes.KUBE_UPGRADING_FIRST_MASTER_FAILED)
 
+    def _setup_multiplex_control_plane_upgrade(self, control_plane_versions):
+        """Create controller-0 and mock a 3-controller (multiplex) environment.
+
+        controller-0 holds the most advanced control plane, so it is the
+        first control plane being upgraded.
+        """
+        # Create controller-0
+        config_uuid = str(uuid.uuid4())
+        controller0_host_uuid = str(uuid.uuid4())
+        self._create_test_ihost(
+            personality=constants.CONTROLLER,
+            hostname=constants.CONTROLLER_0_HOSTNAME,
+            uuid=controller0_host_uuid,
+            config_status=None,
+            config_applied=config_uuid,
+            config_target=config_uuid,
+            invprovision=constants.PROVISIONED,
+            administrative=constants.ADMIN_UNLOCKED,
+            operational=constants.OPERATIONAL_ENABLED,
+            availability=constants.AVAILABILITY_ONLINE,
+            mgmt_mac='00:11:22:33:44:55'
+        )
+
+        # Create an upgrade
+        utils.create_test_kube_upgrade(
+            from_version='v1.31.0',
+            to_version='v1.33.0',
+            state=kubernetes.KUBE_UPGRADING_FIRST_MASTER,
+        )
+
+        # Kubelets are kept current enough so that only the control-plane
+        # skew policy is exercised.
+        current_kubelet_versions = {
+            'controller-0': 'v1.31.5',
+            'controller-1': 'v1.31.5',
+            'controller-2': 'v1.31.5'}
+        # This is what is inside the load.
+        get_kube_versions_output = [
+            {'version': 'v1.31.0'},
+            {'version': 'v1.31.5'},
+            {'version': 'v1.32.2'},
+            {'version': 'v1.33.0'},
+        ]
+
+        self.service._kube = kubernetes.KubeOperator()
+
+        p = mock.patch('sysinv.common.kubernetes.KubeOperator.kube_get_control_plane_versions')
+        p.start().return_value = control_plane_versions
+        self.addCleanup(p.stop)
+
+        p = mock.patch('sysinv.common.kubernetes.KubeOperator.kube_get_kubelet_versions')
+        p.start().return_value = current_kubelet_versions
+        self.addCleanup(p.stop)
+
+        p = mock.patch('sysinv.common.kubernetes.get_kube_versions')
+        p.start().return_value = get_kube_versions_output
+        self.addCleanup(p.stop)
+
+        p = mock.patch('sysinv.conductor.manager.ConductorManager.sanitize_kubeadm_configmap')
+        p.start().return_value = 0
+        self.addCleanup(p.stop)
+
+        p = mock.patch('sysinv.conductor.manager.ConductorManager.sanitize_kubelet_configmap')
+        p.start().return_value = 0
+        self.addCleanup(p.stop)
+
+        p = mock.patch('sysinv.common.kubernetes.KubeOperator.kubeadm_configmap_reformat')
+        p.start().return_value = 0
+        self.addCleanup(p.stop)
+
+        p = mock.patch('sysinv.common.etcd.get_supported_etcd_version')
+        p.start().return_value = '3.5.21'
+        self.addCleanup(p.stop)
+
+        mock_upgrade_control_plane_agent_api = mock.MagicMock()
+        p = mock.patch.object(agent_rpcapi.AgentAPI, 'kube_upgrade_control_plane',
+                              mock_upgrade_control_plane_agent_api)
+        p.start()
+        self.addCleanup(p.stop)
+
+        return controller0_host_uuid, mock_upgrade_control_plane_agent_api
+
+    def test_kube_upgrade_control_plane_multiplex_success_lagging_within_skew(self):
+        """Test control-plane upgrade on a multiplex system is allowed when
+        every lagging control plane is within one minor of the leader's target
+        """
+        # controller-0 leads at v1.31.5, next target v1.32.2; the lagging
+        # control planes are at v1.31.0, i.e., 32 - 31 = 1 (within tolerance)
+        controller0_host_uuid, mock_upgrade_control_plane_agent_api = \
+            self._setup_multiplex_control_plane_upgrade({
+                'controller-0': 'v1.31.5',
+                'controller-1': 'v1.31.0',
+                'controller-2': 'v1.31.0'})
+
+        self.service.kube_upgrade_control_plane(self.context, controller0_host_uuid)
+
+        mock_upgrade_control_plane_agent_api.assert_called_once_with(
+            self.context, controller0_host_uuid, '3.5.21', 'v1.32.2', True)
+        updated_upgrade = self.dbapi.kube_upgrade_get_one()
+        self.assertNotEqual(updated_upgrade.state,
+                            kubernetes.KUBE_UPGRADING_FIRST_MASTER_FAILED)
+
+    def test_kube_upgrade_control_plane_multiplex_failure_lagging_exceeds_skew(self):
+        """Test control-plane upgrade on a multiplex system is rejected when
+        any lagging control plane is more than one minor behind the target
+        """
+        # controller-0 leads at v1.31.5, next target v1.32.2; controller-2 is
+        # at v1.30.6, i.e., 32 - 30 = 2 (> +/-1 tolerance)
+        controller0_host_uuid, mock_upgrade_control_plane_agent_api = \
+            self._setup_multiplex_control_plane_upgrade({
+                'controller-0': 'v1.31.5',
+                'controller-1': 'v1.31.0',
+                'controller-2': 'v1.30.6'})
+
+        self.service.kube_upgrade_control_plane(self.context, controller0_host_uuid)
+
+        mock_upgrade_control_plane_agent_api.assert_not_called()
+        updated_upgrade = self.dbapi.kube_upgrade_get_one()
+        self.assertEqual(updated_upgrade.state, kubernetes.KUBE_UPGRADING_FIRST_MASTER_FAILED)
+
     def test_kube_upgrade_control_plane_simplex_failure_with_invalid_state(self):
         """Test successful execution of control-plane upgrade on simplex systems with invalid state
 

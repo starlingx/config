@@ -20324,14 +20324,21 @@ class ConductorManager(service.PeriodicService):
                           % (kubelet_skew, kubernetes.KUBELET_MINOR_SKEW_TOLERANCE, host))
                 rc = 1
 
-        # Evaluate control-plane version skew. Prevent kubeadm upgrade of
-        # first master unless all control-planes are the same version.
-        # The client and server will exceed minor version skew of +/- 1.
+        # Evaluate control-plane version skew. The most-advanced control
+        # plane may be at most one minor version ahead of the least-advanced
+        # one. Generalised across an arbitrary number of controllers:
+        # advancing the leader is blocked only when a lagging control plane
+        # has not caught up to within one minor of the leader's new target.
         all_equal = len(set(cp_versions.values())) == 1
         if is_first and not all_equal:
-            LOG.error("Kubernetes minor version skew exceeds +/-1 tolerance. "
-                      "second control-plane upgrade %s is mandatory.")
-            rc = 1
+            min_cp_version = min(cp_versions.values(), key=LooseVersion)
+            cp_skew = kube_operator.control_plane_version_skew(
+                kubeadm_version, min_cp_version)
+            if cp_skew > 1:
+                LOG.error("Kubernetes control-plane minor version skew %d "
+                          "exceeds +/-1 tolerance; a lagging control-plane "
+                          "upgrade is mandatory." % cp_skew)
+                rc = 1
 
         # Check that we are in appropriate state to upgrade second master,
         # otherwise we use the wrong upgrade API.
