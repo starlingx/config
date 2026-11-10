@@ -3,13 +3,13 @@ Description=Certificate Alarm
 After=network-online.target syslog-ng.service config.service
 
 [Service]
-Type=simple
-RemainAfterExit=yes
+Type=exec
 User=root
-Environment=OCF_ROOT=/usr/lib/ocf
-ExecStart=/usr/lib/ocf/resource.d/platform/cert-alarm start
-ExecStop=/usr/lib/ocf/resource.d/platform/cert-alarm stop
+ExecStart=/usr/bin/cert-alarm --config-file=/etc/sysinv/cert-alarm.conf
+ExecStartPost=/bin/sh -c 'echo $MAINPID > /var/run/cert-alarm.pid'
+ExecStopPost=/bin/rm -f /var/run/cert-alarm.pid
 PIDFile=/var/run/cert-alarm.pid
+Restart=no
 
 [Install]
 WantedBy=multi-user.target

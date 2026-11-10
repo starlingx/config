@@ -9,7 +9,6 @@ Rules-Requires-Root: no
 Package: cert-alarm
 Architecture: any
 Depends: logrotate,
-         stx-ocf-scripts,
          syslog-ng,
          ${misc:Depends},
          ${shlibs:Depends}
