@@ -33,6 +33,7 @@ import netaddr
 import uuid
 import threading
 import wsme
+import yaml
 from time import sleep
 
 from docker.errors import ImageNotFound
@@ -4638,6 +4639,66 @@ class ManagerTestCase(base.DbTestCase):
 
         updated_upgrade = self.dbapi.kube_upgrade_get_one()
         self.assertEqual(updated_upgrade.state, kubernetes.KUBE_UPGRADED_NETWORKING)
+
+    def _sanitize_kubelet_configmap(self, kubelet_yaml, kubelet_versions,
+                                    target_version):
+        """Run sanitize_kubelet_configmap, return (rc, patched kubelet config)"""
+        self.service._kube = mock.Mock()
+        self.service._kube.kube_read_config_map.return_value = \
+            mock.Mock(data={'kubelet': kubelet_yaml})
+        self.service._kube.kube_get_kubelet_versions.return_value = \
+            kubelet_versions
+
+        rc = self.service.sanitize_kubelet_configmap(target_version)
+
+        patch_args = self.service._kube.kube_patch_config_map.call_args
+        patched = None
+        if patch_args:
+            patched = yaml.safe_load(patch_args[0][2]['data']['kubelet'])
+        return rc, patched
+
+    def test_sanitize_kubelet_configmap_gate_set_for_134_kubelets(self):
+        for version in ('v1.33.5', 'v1.34.1'):
+            rc, patched = self._sanitize_kubelet_configmap(
+                'kind: KubeletConfiguration\n',
+                {'controller-0': 'v1.35.0', 'controller-1': version},
+                'v1.35.0')
+            self.assertEqual(rc, 0)
+            self.assertEqual(patched['imagePullCredentialsVerificationPolicy'],
+                             'NeverVerify')
+            self.assertEqual(patched['featureGates'],
+                             {'KubeletEnsureSecretPulledImages': True})
+
+    def test_sanitize_kubelet_configmap_gate_not_set_for_old_kubelets(self):
+        rc, patched = self._sanitize_kubelet_configmap(
+            'kind: KubeletConfiguration\n',
+            {'controller-0': 'v1.32.2', 'controller-1': 'v1.34.1'},
+            'v1.35.0')
+        self.assertEqual(rc, 0)
+        self.assertEqual(patched['imagePullCredentialsVerificationPolicy'],
+                         'NeverVerify')
+        self.assertNotIn('featureGates', patched)
+
+    def test_sanitize_kubelet_configmap_gate_removed_for_135_kubelets(self):
+        rc, patched = self._sanitize_kubelet_configmap(
+            'kind: KubeletConfiguration\n'
+            'featureGates:\n'
+            '  KubeletEnsureSecretPulledImages: true\n',
+            {'controller-0': 'v1.35.0', 'controller-1': 'v1.35.0'},
+            'v1.36.0')
+        self.assertEqual(rc, 0)
+        self.assertNotIn('featureGates', patched)
+
+    def test_sanitize_kubelet_configmap_keeps_other_gates(self):
+        rc, patched = self._sanitize_kubelet_configmap(
+            'kind: KubeletConfiguration\n'
+            'featureGates:\n'
+            '  KubeletEnsureSecretPulledImages: true\n'
+            '  OtherGate: true\n',
+            {'controller-0': 'v1.35.0'},
+            'v1.36.0')
+        self.assertEqual(rc, 0)
+        self.assertEqual(patched['featureGates'], {'OtherGate': True})
 
     def test_kube_upgrade_networking_failure_sanitize_feature_gates_failed(self):
         """Test failed execution of kubernetes networking upgrade (sanitize_feature_gates_failed)
