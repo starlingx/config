@@ -27,12 +27,11 @@ class TestInodeActiveGetByMissingImemory(base.DbTestCase):
         kwargs['availability'] = availability
         return utils.create_test_ihost(**kwargs)
 
-    def _create_inode(self, host, numa_node=0, is_active=True):
-        capabilities = {'is_active': is_active}
+    def _create_inode(self, host, numa_node=0, numa_node_active=True):
         return self.dbapi.inode_create(host['id'], {
             'forihostid': host['id'],
             'numa_node': numa_node,
-            'capabilities': capabilities,
+            'numa_node_active': numa_node_active,
         })
 
     def _create_imemory(self, host, inode):
@@ -60,24 +59,11 @@ class TestInodeActiveGetByMissingImemory(base.DbTestCase):
 
     def test_excludes_inactive_inode(self):
         host = self._create_host()
-        self._create_inode(host, is_active=False)
+        self._create_inode(host, numa_node_active=False)
 
         result = self.dbapi.inode_active_get_by_missing_imemory()
 
         self.assertEqual(0, len(result))
-
-    def test_legacy_inode_without_is_active_treated_as_active(self):
-        host = self._create_host()
-        # capabilities without 'is_active' key — legacy row
-        self.dbapi.inode_create(host['id'], {
-            'forihostid': host['id'],
-            'numa_node': 0,
-            'capabilities': {},
-        })
-
-        result = self.dbapi.inode_active_get_by_missing_imemory()
-
-        self.assertEqual(1, len(result))
 
     def test_excludes_offline_host_by_default(self):
         offline_host = self._create_host(availability=constants.AVAILABILITY_OFFLINE)

@@ -1617,13 +1617,10 @@ class Connection(api.Connection):
 
     @db_objects.objectify(objects.node)
     def inode_active_get_by_ihost(self, ihost):
-        # Nodes lacking 'is_active' in capabilities are legacy rows created
-        # before the field was introduced; treat them as active so they are
-        # not silently dropped during a re-audit on an upgraded host.
         query = model_query(models.inode)
         query = add_inode_filter_by_ihost(query, ihost)
-        return [n for n in query.all()
-                if (n.capabilities or {}).get('is_active') is not False]
+        query = query.filter(models.inode.numa_node_active.is_(True))
+        return query.all()
 
     @db_objects.objectify(objects.node)
     def inode_active_get_by_missing_imemory(self, exclude_offline=True):
@@ -1631,13 +1628,13 @@ class Connection(api.Connection):
         query = query.outerjoin(models.imemory,
                                 models.imemory.forinodeid == models.inode.id)
         query = query.filter(models.imemory.id.is_(None))
+        query = query.filter(models.inode.numa_node_active.is_(True))
         if exclude_offline:
             query = query.join(models.ihost,
                                models.ihost.id == models.inode.forihostid)
             query = query.filter(models.ihost.availability !=
                                  constants.AVAILABILITY_OFFLINE)
-        return [n for n in query.all()
-                if (n.capabilities or {}).get('is_active') is not False]
+        return query.all()
 
     @db_objects.objectify(objects.node)
     def inode_update(self, inode_id, values):

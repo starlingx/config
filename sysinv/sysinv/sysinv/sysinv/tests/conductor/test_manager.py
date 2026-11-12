@@ -11163,7 +11163,7 @@ class ManagerTestCase(base.DbTestCase):
 
     def test_inumas_update_by_ihost_activates_new_numa_node(self):
         # Simulate a BIOS change that adds a second NUMA node (e.g. SNC-1 -> SNC-2).
-        # The new node should be created with is_active=True and the existing
+        # The new node should be created with numa_node_active=True and the existing
         # node should be re-confirmed active.
         config_uuid = str(uuid.uuid4())
         ihost = self._create_test_ihost(
@@ -11183,7 +11183,7 @@ class ManagerTestCase(base.DbTestCase):
 
         # Only node 0 exists in DB initially
         utils.create_test_node(id=1, numa_node=0, forihostid=host_id,
-                               capabilities={'is_active': True})
+                               numa_node_active=True)
 
         # Agent now reports both node 0 and node 1
         inuma_dict_array = [{'numa_node': 0}, {'numa_node': 1}]
@@ -11195,8 +11195,8 @@ class ManagerTestCase(base.DbTestCase):
         # Both nodes must exist and be active
         self.assertIn(0, numa_map)
         self.assertIn(1, numa_map)
-        self.assertTrue(numa_map[0]['capabilities'].get('is_active'))
-        self.assertTrue(numa_map[1]['capabilities'].get('is_active'))
+        self.assertTrue(numa_map[0]['numa_node_active'])
+        self.assertTrue(numa_map[1]['numa_node_active'])
 
     def test_inumas_update_by_ihost_deactivates_removed_numa_node(self):
         # Simulate a BIOS change that removes a NUMA node (e.g. SNC-2 -> SNC-1).
@@ -11220,9 +11220,9 @@ class ManagerTestCase(base.DbTestCase):
 
         # Both nodes exist in DB initially
         utils.create_test_node(id=1, numa_node=0, forihostid=host_id,
-                               capabilities={'is_active': True})
+                               numa_node_active=True)
         utils.create_test_node(id=2, numa_node=1, forihostid=host_id,
-                               capabilities={'is_active': True})
+                               numa_node_active=True)
 
         # Agent now reports only node 0 (node 1 disappeared)
         inuma_dict_array = [{'numa_node': 0}]
@@ -11235,8 +11235,8 @@ class ManagerTestCase(base.DbTestCase):
         self.assertIn(0, numa_map)
         self.assertIn(1, numa_map)
         # Node 0 stays active, node 1 must be marked inactive
-        self.assertTrue(numa_map[0]['capabilities'].get('is_active'))
-        self.assertFalse(numa_map[1]['capabilities'].get('is_active'))
+        self.assertTrue(numa_map[0]['numa_node_active'])
+        self.assertFalse(numa_map[1]['numa_node_active'])
 
     def test_iport_update_by_ihost_numa_affinity_change_snc1_to_snc2(self):
         """Test port numa_node and node_id update when SNC-1 expands to SNC-2.

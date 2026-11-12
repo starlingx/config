@@ -247,6 +247,7 @@ class Connection(object):
                          'uuid': uuidutils.generate_uuid(),
                          'numa_node': '0',
                          'forihostid': 'uuid-1',
+                         'numa_node_active': True,
                          'capabilities': { ... },
                         }
         :returns: An inode.
@@ -271,9 +272,9 @@ class Connection(object):
     @abc.abstractmethod
     def inode_get_list(self, limit=None, marker=None,
                       sort_key=None, sort_dir=None):
-        """Return a list of cpus.
+        """Return a list of inodes.
 
-        :param limit: Maximum number of cpus to return.
+        :param limit: Maximum number of inodes to return.
         :param marker: the last item of the previous page; we return the next
                        result set.
         :param sort_key: Attribute by which results should be sorted.
@@ -285,27 +286,23 @@ class Connection(object):
     def inode_get_by_ihost(self, ihost, limit=None,
                                         marker=None, sort_key=None,
                                         sort_dir=None):
-        """List all the cpus for a given ihost.
+        """List all the inodes for a given ihost.
 
         :param ihost: The id or uuid of an ihost.
-        :param limit: Maximum number of cpus to return.
+        :param limit: Maximum number of inodes to return.
         :param marker: the last item of the previous page; we return the next
                        result set.
         :param sort_key: Attribute by which results should be sorted
         :param sort_dir: direction in which results should be sorted
                          (asc, desc)
-        :returns: A list of cpus.
+        :returns: A list of inodes.
         """
 
     @abc.abstractmethod
     def inode_active_get_by_ihost(self, ihost):
         """List active NUMA nodes for a given ihost.
 
-        Returns only nodes where capabilities['is_active'] is not False.
-        Nodes whose capabilities dict lacks the 'is_active' key are treated
-        as active. This legacy case occurs for NUMA node rows that were
-        created before the is_active field was introduced (e.g. hosts
-        inventoried on an older software release and not yet re-audited).
+        Returns only nodes where numa_node_active is True.
 
         :param ihost: The id or uuid of an ihost.
         :returns: A list of active inodes.
@@ -315,11 +312,7 @@ class Connection(object):
     def inode_active_get_by_missing_imemory(self, exclude_offline=True):
         """List active NUMA nodes that have no corresponding imemory row.
 
-        Returns only nodes where capabilities['is_active'] is not False.
-        Nodes whose capabilities dict lacks the 'is_active' key are treated
-        as active. This legacy case occurs for NUMA node rows that were
-        created before the is_active field was introduced (e.g. hosts
-        inventoried on an older software release and not yet re-audited).
+        Returns only nodes where numa_node_active is True.
 
         :param exclude_offline: If True, exclude nodes belonging to offline hosts.
         :returns: A list of active inodes missing an imemory row.

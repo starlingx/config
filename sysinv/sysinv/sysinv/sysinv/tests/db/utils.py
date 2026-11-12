@@ -86,6 +86,7 @@ def get_test_node(**kw):
         'id': kw.get('id'),
         'numa_node': kw.get('numa_node', 0),
         'capabilities': kw.get('capabilities', {}),
+        'numa_node_active': kw.get('numa_node_active', True),
         'forihostid': kw.get('forihostid', 1)
     }
     return node

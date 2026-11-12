@@ -4801,7 +4801,7 @@ class ConductorManager(service.PeriodicService):
         # Intentionally additive only — if a numa node disappears (e.g. SNC BIOS
         # change, NPS reconfiguration) the stale i_node record is left in place to
         # preserve user-configured memory (platform_reserved_mib, hugepages).
-        # is_active in capabilities tracks whether the node is currently present in
+        # numa_node_active tracks whether the node is currently present in
         # hardware so consumers (worker_reserved.conf, cgroup cpuset) can filter.
 
         db_ports = self.dbapi.ethernet_port_get_by_host(ihost_uuid)
@@ -4813,19 +4813,17 @@ class ConductorManager(service.PeriodicService):
                 # re-activate node in case it was previously marked inactive
                 for db_inode in db_inodes:
                     if db_inode.numa_node == reported_numa_node:
-                        capabilities = db_inode.capabilities or {}
-                        capabilities['is_active'] = True
                         self.dbapi.inode_update(db_inode.uuid,
-                                                {'capabilities': capabilities})
+                                                {'numa_node_active': True})
                         break
                 continue
 
             try:
-                new_inode_dict = {'forihostid': ihost['id']}
+                new_inode_dict = {
+                    'forihostid': ihost['id'],
+                    'numa_node_active': True
+                }
                 new_inode_dict.update(reported_numa)
-                capabilities = new_inode_dict.get('capabilities') or {}
-                capabilities['is_active'] = True
-                new_inode_dict['capabilities'] = capabilities
                 new_inode = self.dbapi.inode_create(ihost['id'], new_inode_dict)
 
                 for db_port in db_ports:
@@ -4863,9 +4861,7 @@ class ConductorManager(service.PeriodicService):
             }
             for db_inode in all_db_inodes:
                 if db_inode.numa_node in stale_numa_nodes:
-                    capabilities = db_inode.capabilities or {}
-                    capabilities['is_active'] = False
-                    self.dbapi.inode_update(db_inode.uuid, {'capabilities': capabilities})
+                    self.dbapi.inode_update(db_inode.uuid, {'numa_node_active': False})
             for db_port in db_ports:
                 if db_port['node_id'] in stale_nodeids:
                     port_numa_node = cutils.normalise_numa_node(db_port['numa_node'])

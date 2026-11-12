@@ -24,6 +24,7 @@ class Node(base.SysinvObject):
 
             'numa_node': int,
             'capabilities': utils.dict_or_none,
+            'numa_node_active': bool,
              }
 
     @base.remotable_classmethod
