@@ -3,13 +3,13 @@ Description=Certificate Monitor
 After=network-online.target syslog-ng.service config.service sysinv-api.service
 
 [Service]
-Type=simple
-RemainAfterExit=yes
+Type=exec
 User=root
-Environment=OCF_ROOT=/usr/lib/ocf
-ExecStart=/usr/lib/ocf/resource.d/platform/cert-mon start
-ExecStop=/usr/lib/ocf/resource.d/platform/cert-mon stop
+ExecStart=/usr/bin/cert-mon --config-file=/etc/sysinv/cert-mon.conf
+ExecStartPost=/bin/sh -c 'echo $MAINPID > /var/run/cert-mon.pid'
+ExecStopPost=/bin/rm -f /var/run/cert-mon.pid
 PIDFile=/var/run/cert-mon.pid
+Restart=no
 
 [Install]
 WantedBy=multi-user.target

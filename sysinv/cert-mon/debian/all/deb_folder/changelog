@@ -1,3 +1,17 @@
+cert-mon (1.0-2) unstable; urgency=medium
+
+  * Convert cert-mon from an OCF-managed service to a native Systemd
+    service. Replace the OCF resource agent with a Type=exec systemd
+    unit that launches the cert-mon daemon directly, install the unit to
+    /usr/lib/systemd/system, and remove the now-unused OCF script and
+    the stx-ocf-scripts dependency. The unit writes
+    /var/run/cert-mon.pid from the main PID. For now SM still starts and
+    stops the service, through the sysd-service plugin type (SM database
+    updated in starlingx/ha), and uses the PID file for process-death
+    detection.
+
+ -- Aman Pandae <AmanPandae.Mothukuri@windriver.com>  Wed, 18 Nov 2026 18:00:00 +0000
+
 cert-mon (1.0-1) unstable; urgency=medium
 
   * Initial release.
