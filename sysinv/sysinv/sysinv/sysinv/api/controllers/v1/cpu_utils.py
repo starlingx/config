@@ -22,8 +22,6 @@ CORE_FUNCTIONS = [
     constants.NO_FUNCTION
 ]
 
-VSWITCH_MIN_CORES = 0
-VSWITCH_MAX_CORES = 8
 # Dependent on DRBD_CPU_MASK_SIZE from drbd-headers/linux/drbd.h
 DRBD_CPU_MASK_LIMIT = 908
 
@@ -348,15 +346,6 @@ def check_core_allocations(host, cpu_counts, cpu_lists=None):
             raise wsme.exc.ClientSideError(
                 ('vSwitch cpus can only be used with a vswitch_type '
                  'specified.'))
-
-    vswitch_physical_cores = total_vswitch_cores
-    if host.hyperthreading:
-        vswitch_physical_cores /= 2
-    if vswitch_physical_cores > VSWITCH_MAX_CORES:
-        raise wsme.exc.ClientSideError(
-            "The %s function can only be assigned up to %s cores." %
-            (constants.VSWITCH_FUNCTION.lower(), VSWITCH_MAX_CORES))
-
     reserved_for_applications = len(host.cpus) - total_platform_cores - \
                        total_vswitch_cores - total_isolated_cores
     if reserved_for_applications <= 0:

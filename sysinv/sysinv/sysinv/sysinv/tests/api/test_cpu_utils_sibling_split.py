@@ -16,6 +16,7 @@ required and no global module state is mutated.
 
 import itertools
 import unittest
+from unittest import mock
 
 import wsme
 
@@ -551,3 +552,90 @@ class TestCpuSiblingThreadSplitBugCondition(unittest.TestCase):
             violations, [],
             "Boundary split! Violations: %s"
             % _format_violations(violations))
+
+
+class TestCheckCoreAllocationsVswitchGuards(unittest.TestCase):
+    """
+    check_core_allocations() guards around vswitch allocation.
+
+    There is no upper bound on the number of vswitch cores (the former
+    VSWITCH_MAX_CORES = 8 cap was removed). The remaining guards, the
+    per-node core bound and the host-wide application floor, are exercised
+    here. create_test_host_cpus-style fixtures bypass validation, so these
+    tests drive check_core_allocations() directly.
+    """
+
+    def setUp(self):
+        super(TestCheckCoreAllocationsVswitchGuards, self).setUp()
+        # vswitch allocations look up the vswitch type through the pecan
+        # request; patch both so no live request is needed.
+        for patcher in (
+                mock.patch.object(cpu_utils, 'pecan'),
+                mock.patch.object(cpu_utils.cutils, 'get_vswitch_type',
+                                  return_value=constants.VSWITCH_TYPE_OVS_DPDK)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_vswitch_cores_above_former_cap_are_accepted(self):
+        """
+        More than 8 physical cores (16 logical on an HT host) for vswitch
+        must no longer be rejected.
+
+        1 node, 20 physical cores (40 logical CPUs), HT enabled.
+        2 platform + 20 vswitch logical CPUs (10 physical cores for vswitch).
+        """
+        host = build_round_robin_host(num_nodes=1,
+                                      physical_cores_per_node=20)
+
+        cpu_counts = _make_empty_cpu_counts(1)
+        cpu_counts[0][constants.PLATFORM_FUNCTION] = 2
+        cpu_counts[0][constants.VSWITCH_FUNCTION] = 20
+
+        # Should not raise.
+        cpu_utils.check_core_allocations(host, cpu_counts)
+
+    def test_all_cores_to_vswitch_leaves_no_application_core(self):
+        """
+        Host-wide application floor: assigning every core that is not
+        platform to vswitch must still be rejected.
+
+        1 node, 8 physical cores (16 logical CPUs), HT enabled.
+        2 platform + 14 vswitch leaves 0 unused cores for application.
+        """
+        host = build_round_robin_host(num_nodes=1,
+                                      physical_cores_per_node=8)
+
+        cpu_counts = _make_empty_cpu_counts(1)
+        cpu_counts[0][constants.PLATFORM_FUNCTION] = 2
+        cpu_counts[0][constants.VSWITCH_FUNCTION] = 14
+
+        with self.assertRaises(wsme.exc.ClientSideError) as cm:
+            cpu_utils.check_core_allocations(host, cpu_counts)
+
+        self.assertEqual(
+            "There must be at least one unused core for %s." %
+            constants.APPLICATION_FUNCTION,
+            cm.exception.faultstring)
+
+    def test_more_cores_requested_than_present_on_node(self):
+        """
+        Per-node bound: requesting more logical cores on one node than it
+        has must be rejected.
+
+        1 node, 4 physical cores (8 logical CPUs), HT enabled.
+        2 platform + 8 vswitch = 10 requested > 8 available.
+        """
+        host = build_round_robin_host(num_nodes=1,
+                                      physical_cores_per_node=4)
+
+        cpu_counts = _make_empty_cpu_counts(1)
+        cpu_counts[0][constants.PLATFORM_FUNCTION] = 2
+        cpu_counts[0][constants.VSWITCH_FUNCTION] = 8
+
+        with self.assertRaises(wsme.exc.ClientSideError) as cm:
+            cpu_utils.check_core_allocations(host, cpu_counts)
+
+        self.assertEqual(
+            "More total logical cores requested than present on Processor "
+            "0 (8 cores).",
+            cm.exception.faultstring)
