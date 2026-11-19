@@ -127,12 +127,41 @@ class ContainerdOperator(object):
 
 
 class EtcdOperator(object):
-    '''Class to encapsulate etcd operations for Sysinv Agent'''
+    '''Class to encapsulate etcd operations for Sysinv Agent
 
-    def __init__(self):
-        self._etcd_db_path = os.path.join(
+    Hosts with a fixed etcd member run etcd-fixed.service with its data in the
+    directory named by ETCD_DATA_DIR. Older hosts run the sm-managed 'etcd'
+    service with its data in /opt/etcd/db/controller.etcd.
+
+    The fixed member's environment file is read on use rather than once when
+    the agent starts, because the platform upgrade activate can create it
+    while sysinv-agent is running.
+    '''
+
+    @property
+    def _fixed_member_config(self):
+        return etcd.get_fixed_member_config()
+
+    @property
+    def service_name(self):
+        if self._fixed_member_config:
+            return etcd.ETCD_FIXED_SYSTEMD_SERVICE_NAME
+        return kubernetes.KUBE_ETCD_SYSTEMD_SERVICE_NAME
+
+    @property
+    def _etcd_db_path(self):
+        fixed_member_config = self._fixed_member_config
+        if fixed_member_config:
+            return fixed_member_config['ETCD_DATA_DIR'].rstrip('/')
+        return os.path.join(
                 constants.ETCD_PATH, constants.ETCD_DIR_NAME, etcd.ETCD_DB_FILE_NAME)
-        self._etcd_bkp_path = os.path.join(
+
+    @property
+    def _etcd_bkp_path(self):
+        fixed_member_config = self._fixed_member_config
+        if fixed_member_config:
+            return fixed_member_config['ETCD_DATA_DIR'].rstrip('/') + '.bck'
+        return os.path.join(
                 constants.ETCD_PATH, constants.ETCD_DIR_NAME, etcd.ETCD_BACKUP_FILE_NAME)
 
     def cleanup_etcd(self):
@@ -180,16 +209,20 @@ class EtcdOperator(object):
         except Exception as ex:
             raise exception.SysinvException("Failed to move etcd with error: [%s]" % (ex))
 
-    def _restart_etcd(self, force=False):
+    def restart_etcd(self, force=False):
         """Restart etcd service
 
         :param: force: True restart service regardless of active status,
                        False check status before trying to restart
         """
-        service = kubernetes.KUBE_ETCD_SYSTEMD_SERVICE_NAME
+        service = self.service_name
         try:
             if force or utils.systemctl_is_active_service(service):
-                utils.sm_restart_service(service)
+                if self._fixed_member_config:
+                    # The fixed member is managed by systemd, not by sm.
+                    utils.systemctl_restart_service(service)
+                else:
+                    utils.sm_restart_service(service)
             else:
                 LOG.info("Etcd service is not active")
         except Exception as ex:
@@ -247,7 +280,14 @@ class EtcdOperator(object):
             if os.path.exists(self._etcd_db_path):
                 shutil.rmtree(self._etcd_db_path)
                 LOG.info("Previous etcd database removed from %s" % (self._etcd_db_path))
-            etcd.restore_etcd_snapshot(etcd.ETCD_SNAPSHOT_FULL_FILE_PATH, self._etcd_db_path)
+            member_name = None
+            peer_url = None
+            fixed_member_config = self._fixed_member_config
+            if fixed_member_config:
+                member_name = fixed_member_config.get('ETCD_NAME')
+                peer_url = fixed_member_config.get('ETCD_INITIAL_ADVERTISE_PEER_URLS')
+            etcd.restore_etcd_snapshot(etcd.ETCD_SNAPSHOT_FULL_FILE_PATH, self._etcd_db_path,
+                                       member_name=member_name, peer_url=peer_url)
             LOG.info("Etcd snapshot restored successfully to %s" % (self._etcd_db_path))
         except Exception as ex:
             raise exception.SysinvException("Failed to restore etcd snapshot. Error: [%s]" % (ex))
@@ -261,7 +301,7 @@ class EtcdOperator(object):
         """
         try:
             self.update_etcd_symlink(to_etcd_version)
-            self._restart_etcd(force=force)
+            self.restart_etcd(force=force)
         except Exception as ex:
             raise exception.SysinvException("Error upgrading etcd version: %s" % (ex))
 
@@ -646,7 +686,7 @@ class KubeControllerOperator(KubeHostOperator):
         # etcd doesn't have downgrade mechanism, so we can only revert to the
         # to the snapshot version. If no upgrade actually occurred, we can
         # attempt to restore the binary and restart it before drain-node.
-        service = kubernetes.KUBE_ETCD_SYSTEMD_SERVICE_NAME
+        service = self._etcd_operator.service_name
         try:
             restore_etcd_version = self._etcd_operator.retrieve_etcd_version()
             active = utils.systemctl_is_active_service(service)
@@ -692,7 +732,7 @@ class KubeControllerOperator(KubeHostOperator):
 
                 for service in [kubernetes.KUBE_CONTAINERD_SYSTEMD_SERVICE_NAME,
                                 kubernetes.KUBE_DOCKER_SYSTEMD_SERVICE_NAME,
-                                kubernetes.KUBE_ETCD_SYSTEMD_SERVICE_NAME]:
+                                self._etcd_operator.service_name]:
                     self._mask_stop_service(service, runtime=True, now=True)
 
                 restart_services_for_recovery = False
@@ -712,7 +752,7 @@ class KubeControllerOperator(KubeHostOperator):
 
                 kubernetes.enable_kubelet_garbage_collection()
 
-                for service in [kubernetes.KUBE_ETCD_SYSTEMD_SERVICE_NAME,
+                for service in [self._etcd_operator.service_name,
                                 kubernetes.KUBE_DOCKER_SYSTEMD_SERVICE_NAME,
                                 kubernetes.KUBE_CONTAINERD_SYSTEMD_SERVICE_NAME,
                                 kubernetes.KUBELET_SYSTEMD_SERVICE_NAME,
@@ -838,14 +878,14 @@ class KubeControllerOperator(KubeHostOperator):
                 # is managed by sm. Kubelet, containerd, docker and isolcpu_plugin are managed
                 # by pmon, but docker is not actually restarted by the 'pmon-restart' command.
                 # So restart docker using systemctl and restart rest using pmon-restart.
-                utils.sm_restart_service(kubernetes.KUBE_ETCD_SYSTEMD_SERVICE_NAME)
+                self._etcd_operator.restart_etcd(force=True)
                 utils.systemctl_restart_service(kubernetes.KUBE_DOCKER_SYSTEMD_SERVICE_NAME)
                 # kubelet restart also restarts isolcpu_plugin using systemd dependency config.
                 for service in [kubernetes.KUBE_CONTAINERD_SYSTEMD_SERVICE_NAME,
                                 kubernetes.KUBELET_SYSTEMD_SERVICE_NAME]:
                     utils.pmon_restart_service(service)
             else:
-                for service in [kubernetes.KUBE_ETCD_SYSTEMD_SERVICE_NAME,
+                for service in [self._etcd_operator.service_name,
                                 kubernetes.KUBE_DOCKER_SYSTEMD_SERVICE_NAME,
                                 kubernetes.KUBE_CONTAINERD_SYSTEMD_SERVICE_NAME,
                                 kubernetes.KUBELET_SYSTEMD_SERVICE_NAME,
@@ -1184,7 +1224,7 @@ class KubeControllerOperator(KubeHostOperator):
                 LOG.info("etcd binary upgrade not required from: %s"
                         % (from_etcd_version))
 
-            service = kubernetes.KUBE_ETCD_SYSTEMD_SERVICE_NAME
+            service = self._etcd_operator.service_name
             for to_etcd_version in filter_versions:
                 try:
                     # Determine whether this controller has an active etcd.service,

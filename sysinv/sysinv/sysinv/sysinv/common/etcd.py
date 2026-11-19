@@ -49,6 +49,11 @@ ETCD_VERSION_FULL_FILE_PATH = os.path.join(
 ETCD_DB_FILE_NAME = 'controller.etcd'
 ETCD_BACKUP_FILE_NAME = 'controller.etcd.bck'
 ETCD_CONFIG_FILE_PATH = '/etc/default/etcd'
+# Per-controller fixed etcd member. When this file names a data directory, the
+# fixed member (etcd-fixed.service) is the local etcd, not the legacy 'etcd'
+# service whose data lives in /opt/etcd/db/controller.etcd.
+ETCD_FIXED_CONFIG_FILE_PATH = '/etc/default/etcd-fixed'
+ETCD_FIXED_SYSTEMD_SERVICE_NAME = 'etcd-fixed'
 ETCD_CONFIG_CA_FILE = 'caFile'
 ETCD_CONFIG_CERT_FILE = 'certFile'
 ETCD_CONFIG_KEY_FILE = 'keyFile'
@@ -143,21 +148,18 @@ def get_cluster_information():
 
     if not etcd_config:
         try:
-            with open(ETCD_CONFIG_FILE_PATH, 'r') as file:
-                etcd_config_str = file.read()
-            if etcd_config_str:
-                for line in etcd_config_str.strip().split('\n'):
-                    split_line = line.strip().split("=")
-                    if split_line[0] == 'ETCD_CERT_FILE':
-                        etcd_config.update({ETCD_CONFIG_CERT_FILE: split_line[1].strip('"')})
-                    if split_line[0] == 'ETCD_KEY_FILE':
-                        etcd_config.update({ETCD_CONFIG_KEY_FILE: split_line[1].strip('"')})
-                    if split_line[0] == 'ETCD_TRUSTED_CA_FILE':
-                        etcd_config.update({ETCD_CONFIG_CA_FILE: split_line[1].strip('"')})
-                    if split_line[0] == 'ETCD_LISTEN_CLIENT_URLS':
-                        # Omit https://[127.0.0.1]:2379"
-                        endpoint = [split_line[1].strip('"').split(',')[0]]
-                        etcd_config.update({ETCD_CONFIG_ENDPOINTS: endpoint})
+            env_config = utils.read_key_value_config(ETCD_CONFIG_FILE_PATH)
+            if env_config:
+                if 'ETCD_CERT_FILE' in env_config:
+                    etcd_config.update({ETCD_CONFIG_CERT_FILE: env_config['ETCD_CERT_FILE']})
+                if 'ETCD_KEY_FILE' in env_config:
+                    etcd_config.update({ETCD_CONFIG_KEY_FILE: env_config['ETCD_KEY_FILE']})
+                if 'ETCD_TRUSTED_CA_FILE' in env_config:
+                    etcd_config.update({ETCD_CONFIG_CA_FILE: env_config['ETCD_TRUSTED_CA_FILE']})
+                if 'ETCD_LISTEN_CLIENT_URLS' in env_config:
+                    # Omit https://[127.0.0.1]:2379"
+                    endpoint = [env_config['ETCD_LISTEN_CLIENT_URLS'].split(',')[0]]
+                    etcd_config.update({ETCD_CONFIG_ENDPOINTS: endpoint})
             else:
                 raise exception.SysinvException("Etcd certs and endpoint information not found "
                                                 "in %s" % (ETCD_CONFIG_FILE_PATH))
@@ -450,13 +452,38 @@ def _use_etcdutl_for_restore():
     return False
 
 
-def restore_etcd_snapshot(snapshot_file, restore_to_file):
+def get_fixed_member_config():
+    """Read the environment file of the local fixed etcd member
+
+    :returns: dict of the ETCD_* settings, or None when this host does not run
+              a fixed etcd member
+    """
+    try:
+        config = utils.read_key_value_config(ETCD_FIXED_CONFIG_FILE_PATH)
+    except (IOError, OSError):
+        return None
+    if not config.get('ETCD_DATA_DIR'):
+        return None
+    return config
+
+
+def restore_etcd_snapshot(snapshot_file, restore_to_file, member_name=None, peer_url=None):
     """"Restore an etcd snapshot
 
     :param snapshot_file: Full path of the snapshot file
     :param restore_to_file: Full path of the restore to file
+    :param member_name: Name of the member to restore as. When given with
+                        peer_url, the restored single-member cluster keeps
+                        the identity of that member instead of etcd's
+                        'default' member on http://localhost:2380.
+    :param peer_url: Peer URL advertised by that member
     """
     command = None
+    member_args = []
+    if member_name and peer_url:
+        member_args = ["--name", member_name,
+                       "--initial-cluster", "%s=%s" % (member_name, peer_url),
+                       "--initial-advertise-peer-urls", peer_url]
     try:
         restore_path = os.path.dirname(restore_to_file)
         if not os.path.exists(restore_path):
@@ -465,7 +492,7 @@ def restore_etcd_snapshot(snapshot_file, restore_to_file):
         if _use_etcdutl_for_restore():
             # etcd 3.6+: use etcdutl (offline utility, no TLS/endpoint flags)
             command = ["etcdutl", "snapshot", "restore", snapshot_file,
-                       "--data-dir", restore_to_file]
+                       "--data-dir", restore_to_file] + member_args
         else:
             # etcd 3.5 and earlier: use etcdctl with cluster credentials
             etcd_config = get_cluster_information()
@@ -483,7 +510,7 @@ def restore_etcd_snapshot(snapshot_file, restore_to_file):
             command = ["etcdctl", "--cert", cert_file, "--key", key_file,
                        "--cacert", ca_cert, "--endpoints", endpoint,
                        "snapshot", "restore", snapshot_file,
-                       "--data-dir", restore_to_file]
+                       "--data-dir", restore_to_file] + member_args
         utils.execute(*command, check_exit_code=0,
                       timeout=ETCD_SNAPSHOT_RESTORE_TIMEOUT)
     except FileExistsError as ex:
