@@ -9272,13 +9272,14 @@ class ConductorManager(service.PeriodicService):
         try:
             self._kube_app_helper._check_patching_operation()
             return False
+        except exception.UsmServiceUnavailable as e:
+            LOG.error("{}. Preventing actions on platform managed "
+                        "applications because the patching state could not be "
+                        "determined.".format(e))
         except exception.SysinvException as e:
             LOG.info("{}. Patching operations are in progress. Suspending "
                         "actions on platform managed application until patching is "
                         "completed.".format(e))
-        except Exception as e:
-            LOG.error("{}. Communication Error with patching subsystem. "
-                        "Preventing managed application actions.".format(e))
         return True
 
     def _auto_recover_managed_app(self, context, app_name, async_recover=True):

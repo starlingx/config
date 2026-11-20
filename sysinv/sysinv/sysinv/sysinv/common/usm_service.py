@@ -1,5 +1,5 @@
 #
-# Copyright (c) 2024 Wind River Systems, Inc.
+# Copyright (c) 2024, 2026 Wind River Systems, Inc.
 #
 # SPDX-License-Identifier: Apache-2.0
 #
@@ -26,6 +26,10 @@ import tsconfig.tsconfig as tsc
 LOG = log.getLogger(__name__)
 token = None
 usm_upgrade = {"upgrade": None, "retrieved_at": None}
+
+# USM serves this port directly, independently of keystone and haproxy. The
+# port is api_port in /etc/software/software.conf.
+USM_LOCAL_ENDPOINT = "http://127.0.0.1:5493"
 
 
 # NOTE (bqian) for compatibility, create a software upgrade
@@ -97,9 +101,14 @@ def get_region_name(dbapi):
 
 
 def get_usm_endpoint(token):
-    if token:
+    # The endpoint published in the Keystone catalogue is served through
+    # haproxy, which the controller manifests bring up at first unlock. Before
+    # that the catalogue already advertises it while nothing answers there, so
+    # prefer it only once the authenticated API is actually serving. USM listens
+    # on its own port throughout, so the query still gets a real answer.
+    if token and is_usm_authapi_ready():
         return token.get_service_internal_url("usm", "usm")
-    return "http://127.0.0.1:5493"
+    return USM_LOCAL_ENDPOINT
 
 
 def _get_token(region_name):
