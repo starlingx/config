@@ -8204,7 +8204,7 @@ class ConductorManager(service.PeriodicService):
 
         return True
 
-    def _audit_pending_runtime_config(self):
+    def _audit_pending_runtime_config(self, context=None):
         """Query runtime config table for pending requests"""
         expired_date = datetime.utcnow() - \
                        timedelta(seconds=constants.RUNTIME_CONFIG_APPLY_TIMEOUT_IN_SECS)
@@ -8216,6 +8216,8 @@ class ConductorManager(service.PeriodicService):
             return
 
         LOG.info("Found stale runtime config entries, retrying the requests...")
+        if context is None:
+            context = ctx.RequestContext('admin', 'admin', is_admin=True)
         for rc in pending_runtime_config:
             try:
                 host = self.dbapi.ihost_get(rc.forihostid)
@@ -8230,8 +8232,9 @@ class ConductorManager(service.PeriodicService):
                 LOG.info("Attempting to reapply target config %s to host %s." % (
                     config_uuid, host.hostname))
                 if host.config_target != config_uuid:
-                    self.dbapi.ihost_update(host.uuid,
-                        {"config_target": config_uuid})
+                    # Go through the locked helper so the 250.001 alarm is
+                    # evaluated before the manifest is replayed.
+                    self._update_host_config_target(context, host, config_uuid)
                 self._update_host_deferred_runtime_config(
                     config_type,
                     config_uuid,
@@ -8380,7 +8383,7 @@ class ConductorManager(service.PeriodicService):
         self._audit_config_out_of_date_hosts()
 
         # check for runtime config entries in pending status
-        self._audit_pending_runtime_config()
+        self._audit_pending_runtime_config(context)
 
         # check whether there are deferred runtime manifests to apply
         self._audit_deferred_runtime_config(context)
