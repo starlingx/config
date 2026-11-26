@@ -5824,6 +5824,127 @@ class ManagerTestCase(base.DbTestCase):
         updated_upgrade = self.dbapi.kube_upgrade_get_one()
         self.assertEqual(updated_upgrade.state, kubernetes.KUBE_UPGRADING_NETWORKING_FAILED)
 
+    def _create_kube_upgrade_for_audit(self, state, age_secs):
+        """Create a kube upgrade in 'state' last updated 'age_secs' ago."""
+        kube_upgrade = utils.create_test_kube_upgrade(
+            from_version='v1.34.8',
+            to_version='v1.35.2',
+            state=state,
+        )
+        stale = timeutils.utcnow() - datetime.timedelta(seconds=age_secs)
+        self.dbapi.kube_upgrade_update(kube_upgrade.uuid, {'updated_at': stale})
+
+    def _run_kube_upgrade_states_audit(self, num_hosts):
+        """Run the kube upgrade state audit on a system with num_hosts hosts."""
+        with mock.patch.object(self.dbapi, 'ihost_get_list',
+                               return_value=[mock.Mock()] * num_hosts):
+            self.service._audit_kube_upgrade_states(self.context)
+
+    def _expected_networking_audit_timeout(self, num_hosts):
+        rollout_timeout = max(
+            manager.KUBE_UPGRADE_AUDIT_NETWORKING_MIN_ROLLOUT,
+            num_hosts * manager.KUBE_UPGRADE_AUDIT_NETWORKING_SECONDS_PER_NODE)
+        return (manager.KUBE_UPGRADE_AUDIT_NETWORKING_SERIAL_ROLLOUTS *
+                rollout_timeout +
+                manager.KUBE_UPGRADE_AUDIT_NETWORKING_MARGIN)
+
+    def test_kube_upgrade_state_timeout_networking_scales_with_hosts(self):
+        """The networking audit limit grows with the number of hosts"""
+        default_timeout = (manager.CONF.conductor_periodic_task_intervals.
+                           kube_upgrade_states * 2)
+        with mock.patch.object(self.dbapi, 'ihost_get_list',
+                               return_value=[mock.Mock()] * 102):
+            timeout = self.service._kube_upgrade_state_timeout(
+                kubernetes.KUBE_UPGRADING_NETWORKING)
+
+        self.assertEqual(self._expected_networking_audit_timeout(102), timeout)
+        self.assertGreater(timeout, default_timeout)
+
+    def test_kube_upgrade_state_timeout_networking_small_system(self):
+        """Small systems keep the default audit limit"""
+        default_timeout = (manager.CONF.conductor_periodic_task_intervals.
+                           kube_upgrade_states * 2)
+        for num_hosts in (1, 2, 12):
+            with mock.patch.object(self.dbapi, 'ihost_get_list',
+                                   return_value=[mock.Mock()] * num_hosts):
+                timeout = self.service._kube_upgrade_state_timeout(
+                    kubernetes.KUBE_UPGRADING_NETWORKING)
+            self.assertEqual(default_timeout, timeout)
+
+    def test_kube_upgrade_state_timeout_other_states_unchanged(self):
+        """Only the networking state gets a host count based audit limit"""
+        default_timeout = (manager.CONF.conductor_periodic_task_intervals.
+                           kube_upgrade_states * 2)
+        states = [kubernetes.KUBE_UPGRADE_DOWNLOADING_IMAGES,
+                  kubernetes.KUBE_UPGRADING_FIRST_MASTER,
+                  kubernetes.KUBE_UPGRADING_SECOND_MASTER]
+        with mock.patch.object(self.dbapi, 'ihost_get_list',
+                               return_value=[mock.Mock()] * 102):
+            for state in states:
+                self.assertEqual(
+                    default_timeout,
+                    self.service._kube_upgrade_state_timeout(state))
+
+    def test_kube_upgrade_state_timeout_host_lookup_failure(self):
+        """A host lookup error falls back to the default audit limit"""
+        default_timeout = (manager.CONF.conductor_periodic_task_intervals.
+                           kube_upgrade_states * 2)
+        with mock.patch.object(self.dbapi, 'ihost_get_list',
+                               side_effect=Exception('db error')):
+            timeout = self.service._kube_upgrade_state_timeout(
+                kubernetes.KUBE_UPGRADING_NETWORKING)
+
+        self.assertEqual(default_timeout, timeout)
+
+    def test_audit_kube_upgrade_states_networking_large_system_in_progress(self):
+        """The audit does not fail a networking step that is still in its limit
+
+        On a 102 host system the networking step runs for about 64 minutes,
+        longer than the default 60 minute limit.
+        """
+        self._create_kube_upgrade_for_audit(
+            kubernetes.KUBE_UPGRADING_NETWORKING, 62 * 60)
+
+        self._run_kube_upgrade_states_audit(102)
+
+        updated_upgrade = self.dbapi.kube_upgrade_get_one()
+        self.assertEqual(kubernetes.KUBE_UPGRADING_NETWORKING,
+                         updated_upgrade.state)
+
+    def test_audit_kube_upgrade_states_networking_large_system_stuck(self):
+        """The audit still fails a networking step that exceeds its limit"""
+        age = self._expected_networking_audit_timeout(102) + 60
+        self._create_kube_upgrade_for_audit(
+            kubernetes.KUBE_UPGRADING_NETWORKING, age)
+
+        self._run_kube_upgrade_states_audit(102)
+
+        updated_upgrade = self.dbapi.kube_upgrade_get_one()
+        self.assertEqual(kubernetes.KUBE_UPGRADING_NETWORKING_FAILED,
+                         updated_upgrade.state)
+
+    def test_audit_kube_upgrade_states_networking_small_system_stuck(self):
+        """Small systems still fail a networking step after the default limit"""
+        self._create_kube_upgrade_for_audit(
+            kubernetes.KUBE_UPGRADING_NETWORKING, 62 * 60)
+
+        self._run_kube_upgrade_states_audit(12)
+
+        updated_upgrade = self.dbapi.kube_upgrade_get_one()
+        self.assertEqual(kubernetes.KUBE_UPGRADING_NETWORKING_FAILED,
+                         updated_upgrade.state)
+
+    def test_audit_kube_upgrade_states_other_state_large_system_stuck(self):
+        """Other states keep the default audit limit on large systems"""
+        self._create_kube_upgrade_for_audit(
+            kubernetes.KUBE_UPGRADE_DOWNLOADING_IMAGES, 62 * 60)
+
+        self._run_kube_upgrade_states_audit(102)
+
+        updated_upgrade = self.dbapi.kube_upgrade_get_one()
+        self.assertEqual(kubernetes.KUBE_UPGRADE_DOWNLOADING_IMAGES_FAILED,
+                         updated_upgrade.state)
+
     def test_kube_upgrade_storage_success(self):
         """Test successful execution of kubernetes storage upgrade
         """
