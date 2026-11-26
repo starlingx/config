@@ -349,7 +349,6 @@ class OVSPuppet(base.BasePuppet):
     def _get_memory_config(self, host):
         vswitch_memory = []
         config = {}
-        vswitch_size = 0
 
         host_memory = self.dbapi.imemory_get_by_ihost(host.id)
         # socket_mem is positional: entry i must belong to NUMA node i, so
@@ -373,7 +372,13 @@ class OVSPuppet(base.BasePuppet):
             'vswitch::dpdk::socket_mem': dpdk_socket_mem
         })
 
-        if vswitch_size == constants.MIB_2M:
+        # dpdk-hugepage-dir is a single global OVS key, so use 2M only if
+        # every node with vswitch pages uses 2M; otherwise keep the 1G default.
+        vswitch_sizes = [memory.vswitch_hugepages_size_mib
+                         for memory in host_memory
+                         if memory.vswitch_hugepages_nr]
+        if vswitch_sizes and all(size == constants.MIB_2M
+                                 for size in vswitch_sizes):
             config.update({
                 'platform::vswitch::params::hugepage_dir': '/mnt/huge-2048kB'
             })
