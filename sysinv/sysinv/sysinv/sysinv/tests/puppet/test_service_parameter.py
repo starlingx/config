@@ -1,4 +1,4 @@
-# Copyright (c) 2025 Wind River Systems, Inc.
+# Copyright (c) 2025-2026 Wind River Systems, Inc.
 #
 # SPDX-License-Identifier: Apache-2.0
 #
@@ -49,3 +49,24 @@ class ServiceParameterTestCaseSysctl(base.PuppetTestCaseMixin,
                 "platform::sysctl::params::json_string": json_str
             }
         )
+
+
+class ServiceParameterTestCaseKubernetes(base.PuppetTestCaseMixin,
+                                         dbbase.AIODuplexSystemTestCase):
+
+    DEFER_KEY = 'platform::kubernetes::params::defer_to_k8s_operator'
+
+    def _update_system_config(self):
+        self.operator.update_system_config()
+        return self.mock_write_config.call_args[0][1]
+
+    def test_defer_to_k8s_operator_absent_when_unset(self):
+        self.assertNotIn(self.DEFER_KEY, self._update_system_config())
+
+    def test_defer_to_k8s_operator_in_hieradata_when_set(self):
+        dbutils.create_test_service_parameter(
+            service=constants.SERVICE_TYPE_KUBERNETES,
+            section=constants.SERVICE_PARAM_SECTION_KUBERNETES_CONFIG,
+            name=constants.SERVICE_PARAM_NAME_KUBERNETES_DEFER_TO_K8S_OPERATOR,
+            value='true')
+        self.assertIs(True, self._update_system_config()[self.DEFER_KEY])
