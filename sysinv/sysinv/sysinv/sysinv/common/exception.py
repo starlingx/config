@@ -1522,6 +1522,11 @@ class KubeHealthFailure(SysinvException):
     message = _("Kubernetes health check failure: %(reason)s")
 
 
+class UsmServiceUnavailable(SysinvException):
+    message = _("Unable to reach the USM service to verify whether a platform "
+                "deploy is in progress: %(reason)s")
+
+
 class KubeAppUploadFailure(SysinvException):
     message = _("Upload of application %(name)s (%(version)s) failed: %(reason)s")
 

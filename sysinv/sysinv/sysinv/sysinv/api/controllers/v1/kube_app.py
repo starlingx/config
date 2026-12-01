@@ -704,10 +704,12 @@ class KubeAppHelper(object):
             LOG.error(e)
             raise
         except Exception as e:
-            # General catch for any other communication errors with the USM service
+            # The USM service could not be reached, so whether a deploy is in
+            # progress is unknown. Report that as its own failure, naming the
+            # underlying error: callers must not read it as a deploy in
+            # progress.
             LOG.error(_("Communication error with USM service: %s" % e))
-            raise exception.SysinvException(_(
-                "Unable to verify patching operation due to USM service communication error."))
+            raise exception.UsmServiceUnavailable(reason=str(e))
 
     def _check_required_patches_are_applied(self, patches=None):
         """Validates that each patch provided is applied on the system"""
@@ -815,14 +817,14 @@ class KubeAppHelper(object):
         if patches:
             try:
                 self._check_patching_operation()
+            except exception.UsmServiceUnavailable as e:
+                raise exception.SysinvException(_(
+                    "{}. Preventing application upload because the required "
+                    "patch(es) cannot be verified.".format(e)))
             except exception.SysinvException as e:
                 raise exception.SysinvException(_(
                     "{}. Please upload after the patching operation "
                     "is completed.".format(e)))
-            except Exception as e:
-                raise exception.SysinvException(_(
-                    "{}. Communication Error with patching subsytem. "
-                    "Preventing application upload.".format(e)))
 
             applied, missing_patches = \
                 self._check_required_patches_are_applied(patches)
