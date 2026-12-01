@@ -778,7 +778,12 @@ def get_interface_address_method(context, iface, network=None, address=None):
     elif iface.ifclass in PCI_INTERFACE_CLASSES:
         return MANUAL_METHOD
     else:
-        if is_controller(context):
+        if (is_controller(context) and
+                networktype == constants.NETWORK_TYPE_PXEBOOT and
+                context['hostname'] not in [constants.CONTROLLER_0_HOSTNAME,
+                                            constants.CONTROLLER_1_HOSTNAME]):
+            return DHCP_METHOD
+        elif is_controller(context):
             # All other interface types that exist on a controller are setup
             # statically since the controller themselves run the DHCP server.
             return STATIC_METHOD

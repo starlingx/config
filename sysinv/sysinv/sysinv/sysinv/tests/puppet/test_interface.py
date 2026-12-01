@@ -927,6 +927,17 @@ class InterfaceTestCase2(InterfaceTestCaseMixin, dbbase.BaseHostTestCase):
             self.context, self.iface, network)
         self.assertEqual(method, 'static')
 
+    def test_get_interface_address_method_for_pxeboot_controller_2(self):
+        self._create_host_and_interface(
+                constants.INTERFACE_CLASS_PLATFORM,
+                constants.NETWORK_TYPE_PXEBOOT)
+        self._do_update_context()
+        self.context['hostname'] = 'controller-2'
+        network = self._find_network_by_type(constants.NETWORK_TYPE_PXEBOOT)
+        method = interface.get_interface_address_method(
+            self.context, self.iface, network)
+        self.assertEqual(method, 'dhcp')
+
     def test_get_interface_address_method_for_mgmt_worker(self):
         self._create_host_and_interface(
                 constants.INTERFACE_CLASS_PLATFORM,
