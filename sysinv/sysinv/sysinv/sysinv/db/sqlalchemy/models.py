@@ -29,7 +29,7 @@ from six.moves.urllib.parse import urlparse
 from oslo_config import cfg
 from oslo_db.sqlalchemy import models
 
-from sqlalchemy import Column, ForeignKey, Integer, BigInteger, Boolean
+from sqlalchemy import Column, ForeignKey, Integer, BigInteger, Boolean, true
 from sqlalchemy import Enum, UniqueConstraint, String, Table, Text, Float
 from sqlalchemy import DateTime, LargeBinary
 from sqlalchemy.ext.declarative import declarative_base
@@ -284,6 +284,7 @@ class inode(Base):
 
     numa_node = Column(Integer)
     capabilities = Column(JSONEncodedDict)
+    numa_node_active = Column(Boolean, nullable=False, server_default=true(), default=True)
 
     forihostid = Column(Integer, ForeignKey('i_host.id', ondelete='CASCADE'))
 
