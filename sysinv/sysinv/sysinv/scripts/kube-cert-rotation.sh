@@ -343,7 +343,7 @@ get_cluster_host_unit_ip() {
 
     ip=$(awk -v host="${hostname}-cluster-host" '$2 == host {print $1}' /etc/hosts | head -1)
 
-    if [ -z "${ip}" ]; then
+    if [ -z "${ip}" ] && [ -n "${fallback}" ]; then
         echo "WARNING: Using fallback IP ${fallback} for ${hostname} (not found in /etc/hosts)" >&2
         ip=${fallback}
     fi
@@ -535,6 +535,8 @@ if [ ${ERR} -eq 0 ]; then
     fi
 fi
 # Renew etcd-server certificate
+# Peers are checked against the IP SANs by source address, which is the
+# floating or the unit address depending on the layout: name both.
 if [ ${ERR} -eq 0 ]; then
     config="
     [req]
@@ -549,8 +551,10 @@ if [ ${ERR} -eq 0 ]; then
     subjectAltName = @alt_names
     [alt_names]
     IP.1 = ${floating_ip}
-    IP.2 = 127.0.0.1
-    IP.3 = ::1
+    IP.2 = ${controller_0_ip}
+    IP.3 = ${controller_1_ip}
+    IP.4 = 127.0.0.1
+    IP.5 = ::1
     "
     renew_cert_by_openssl "/etc/etcd" "etcd-server" "${config}"
     result=$?
@@ -587,20 +591,34 @@ if [ ${ERR} -eq 0 ]; then
 
     local_fixed_cert="/etc/etcd/etcd-${local_fixed_name}.crt"
     if [ -f "${local_fixed_cert}" ]; then
-        # The member renews in place, so reuse the cluster-host address it
-        # already binds. Reading it from the current certificate keeps the
-        # renewed SAN identical to the issued one without a second source of
-        # truth for the address.
-        local_fixed_ip=$(openssl x509 -in "${local_fixed_cert}" -noout \
-            -ext subjectAltName 2>/dev/null \
-            | grep -oE 'IP Address:[0-9a-fA-F:.]+' | head -1 | cut -d: -f2-)
+        # Without an /etc/hosts entry, use the peer address the member
+        # advertises; the certificate's first SAN may be the floating address.
+        local_fixed_ip=$(get_cluster_host_unit_ip "$(hostname)" "")
         if [ "x${local_fixed_ip}" == "x" ]; then
-            ERR_REASON="Failed to read address from ${local_fixed_cert}."
+            local_fixed_ip=$(grep -m1 '^ETCD_INITIAL_ADVERTISE_PEER_URLS=' \
+                /etc/default/etcd-fixed 2>/dev/null | cut -d= -f2- | tr -d '" ' \
+                | cut -d, -f1 | sed -E 's#^https?://##; s#:[0-9]+$##; s#^\[##; s#\]$##')
+            log_info "No $(hostname)-cluster-host entry in /etc/hosts; renewing ${local_fixed_name} for ${local_fixed_ip} from /etc/default/etcd-fixed."
+        fi
+        if [ "x${local_fixed_ip}" == "x" ]; then
+            ERR_REASON="Failed to find the cluster-host address for ${local_fixed_name}."
             ERR=1
         fi
     fi
 
     if [ ${ERR} -eq 0 ] && [ -f "${local_fixed_cert}" ]; then
+        # The floating address is left out when it is the unit address, as
+        # the puppet issuer does.
+        if [ "${floating_ip}" == "${local_fixed_ip}" ]; then
+            member_alt_names="IP.1 = ${local_fixed_ip}
+        IP.2 = 127.0.0.1
+        IP.3 = ::1"
+        else
+            member_alt_names="IP.1 = ${local_fixed_ip}
+        IP.2 = ${floating_ip}
+        IP.3 = 127.0.0.1
+        IP.4 = ::1"
+        fi
         config="
         [req]
         prompt = no
@@ -613,9 +631,7 @@ if [ ${ERR} -eq 0 ]; then
         extendedKeyUsage = ${ETCD_MEMBER_EKU}
         subjectAltName = @alt_names
         [alt_names]
-        IP.1 = ${local_fixed_ip}
-        IP.2 = 127.0.0.1
-        IP.3 = ::1
+        ${member_alt_names}
         "
         renew_cert_by_openssl "/etc/etcd" "etcd-${local_fixed_name}" "${config}"
         result=$?
