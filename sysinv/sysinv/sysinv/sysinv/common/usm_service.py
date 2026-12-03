@@ -266,14 +266,24 @@ def get_platform_upgrade(dbapi, timeout=10):
                 time.sleep(2)  # sleep 2 seconds before reattempting
 
     if upgrade is None:
-        # return the cache if it is recently updated, raise CannotQueryPlatformUpgrade
-        # if no valid cache to use.
+        # No readable state and no usable cache: a hard error, so
+        # host-unlock does not assume "no upgrade". During an AIO-SX to
+        # AIO-DX migration the USM endpoint is briefly down and no upgrade
+        # can be in progress, so report NotFound, which callers handle.
+        # Imported here: sysinv.common.utils imports this module.
+        from sysinv.common import utils as cutils
+        sx_to_dx_migration = cutils.is_simplex_to_duplex_migration(dbapi)
+
         if not usm_upgrade["retrieved_at"]:
+            if sx_to_dx_migration:
+                raise exception.NotFound()
             raise exception.CannotQueryPlatformUpgrade()
 
         secs_from_latest_retrieved = (datetime.utcnow() - usm_upgrade["retrieved_at"]).total_seconds()
         if secs_from_latest_retrieved > 120:
             # data too old
+            if sx_to_dx_migration:
+                raise exception.NotFound()
             raise exception.CannotQueryPlatformUpgrade()
 
         LOG.warn(f"Use cached USM platform upgrade state of {secs_from_latest_retrieved} seconds old")
