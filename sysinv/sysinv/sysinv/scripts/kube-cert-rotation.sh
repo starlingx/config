@@ -595,9 +595,13 @@ if [ ${ERR} -eq 0 ]; then
         # advertises; the certificate's first SAN may be the floating address.
         local_fixed_ip=$(get_cluster_host_unit_ip "$(hostname)" "")
         if [ "x${local_fixed_ip}" == "x" ]; then
-            local_fixed_ip=$(grep -m1 '^ETCD_INITIAL_ADVERTISE_PEER_URLS=' \
-                /etc/default/etcd-fixed 2>/dev/null | cut -d= -f2- | tr -d '" ' \
-                | cut -d, -f1 | sed -E 's#^https?://##; s#:[0-9]+$##; s#^\[##; s#\]$##')
+            local_fixed_ip=$(
+                . /etc/default/etcd-fixed 2>/dev/null || exit 0
+                url=${ETCD_INITIAL_ADVERTISE_PEER_URLS%%,*}
+                url=${url#*://}
+                url=${url%:*}
+                url=${url#[}
+                echo "${url%]}")
             log_info "No $(hostname)-cluster-host entry in /etc/hosts; renewing ${local_fixed_name} for ${local_fixed_ip} from /etc/default/etcd-fixed."
         fi
         if [ "x${local_fixed_ip}" == "x" ]; then
