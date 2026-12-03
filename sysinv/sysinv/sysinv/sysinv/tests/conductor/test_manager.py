@@ -14806,6 +14806,113 @@ class ManagerTestCaseInternal(base.BaseHostTestCase):
         mock_wait.assert_not_called()
         mock_hook.assert_not_called()
 
+    def _run_k8s_health_audit(self, upgrade_in_progress, healthy, tracked,
+                              in_fm=False):
+        alarm_id = fm_constants.FM_ALARM_ID_K8S_CLUSTER_DOWN
+        self.service._alarms_raised = {alarm_id: tracked}
+        self.service.fm_api = mock.MagicMock()
+        self.service.fm_api.get_fault.return_value = (
+            mock.MagicMock() if in_fm else None)
+        verify = mock.MagicMock()
+        if upgrade_in_progress:
+            verify.side_effect = exception.SysinvException("upgrade")
+        with mock.patch.object(self.service,
+                               'verify_k8s_upgrade_not_in_progress', verify), \
+                mock.patch.object(self.service, '_verify_restore_in_progress',
+                                  return_value=False), \
+                mock.patch.object(self.service,
+                                  '_update_k8s_cluster_alarm') as mock_alarm, \
+                mock.patch.object(cutils, 'is_initial_config_complete',
+                                  return_value=True), \
+                mock.patch.object(kubernetes, 'k8s_wait_for_endpoints_health',
+                                  return_value=healthy) as mock_health:
+            self.service._audit_kubernetes_cluster_health(
+                context.get_admin_context())
+        return mock_alarm, mock_health, self.service._alarms_raised[alarm_id]
+
+    def test_audit_k8s_cluster_health_upgrade_tracked_clears_no_probe(self):
+        mock_alarm, mock_health, tracked = self._run_k8s_health_audit(
+            True, False, True, in_fm=True)
+        mock_alarm.assert_called_once_with(fm_constants.FM_ALARM_STATE_CLEAR)
+        mock_health.assert_not_called()
+        self.assertFalse(tracked)
+
+    def test_audit_k8s_cluster_health_upgrade_tracked_not_in_fm_no_clear(self):
+        mock_alarm, mock_health, _ = self._run_k8s_health_audit(
+            True, False, True, in_fm=False)
+        mock_alarm.assert_not_called()
+        mock_health.assert_not_called()
+
+    def test_audit_k8s_cluster_health_upgrade_untracked_in_fm_clears(self):
+        mock_alarm, mock_health, tracked = self._run_k8s_health_audit(
+            True, False, False, in_fm=True)
+        mock_alarm.assert_called_once_with(fm_constants.FM_ALARM_STATE_CLEAR)
+        mock_health.assert_not_called()
+        self.assertFalse(tracked)
+
+    def test_audit_k8s_cluster_health_upgrade_no_alarm_no_probe(self):
+        mock_alarm, mock_health, tracked = self._run_k8s_health_audit(
+            True, False, False)
+        mock_alarm.assert_not_called()
+        mock_health.assert_not_called()
+        self.assertFalse(tracked)
+
+    def test_audit_k8s_cluster_health_no_upgrade_unhealthy_sets(self):
+        mock_alarm, _, tracked = self._run_k8s_health_audit(
+            False, False, False)
+        mock_alarm.assert_called_once_with(
+            fm_constants.FM_ALARM_STATE_SET, "Kubernetes health check failed")
+        self.assertTrue(tracked)
+
+    def test_audit_k8s_cluster_health_no_upgrade_healthy_tracked_clears(self):
+        mock_alarm, _, tracked = self._run_k8s_health_audit(False, True, True)
+        mock_alarm.assert_called_once_with(fm_constants.FM_ALARM_STATE_CLEAR)
+        self.assertFalse(tracked)
+
+    def test_audit_k8s_cluster_health_no_upgrade_no_fm_query(self):
+        mock_alarm, _, _ = self._run_k8s_health_audit(
+            False, True, False, in_fm=True)
+        mock_alarm.assert_not_called()
+        self.service.fm_api.get_fault.assert_not_called()
+
+    def _run_clear_k8s_health_alarm(self, healthy, tracked, in_fm=False):
+        alarm_id = fm_constants.FM_ALARM_ID_K8S_CLUSTER_DOWN
+        self.service._alarms_raised = {alarm_id: tracked}
+        self.service.fm_api = mock.MagicMock()
+        self.service.fm_api.get_fault.return_value = (
+            mock.MagicMock() if in_fm else None)
+        with mock.patch.object(self.service,
+                               '_update_k8s_cluster_alarm') as mock_alarm, \
+                mock.patch.object(kubernetes, 'k8s_wait_for_endpoints_health',
+                                  return_value=healthy) as mock_health:
+            self.service.clear_k8s_cluster_health_alarm(
+                context.get_admin_context())
+        return mock_alarm, mock_health, self.service._alarms_raised[alarm_id]
+
+    def test_clear_k8s_cluster_health_alarm_healthy_tracked(self):
+        mock_alarm, _, tracked = self._run_clear_k8s_health_alarm(
+            True, True, in_fm=True)
+        mock_alarm.assert_called_once_with(fm_constants.FM_ALARM_STATE_CLEAR)
+        self.assertFalse(tracked)
+
+    def test_clear_k8s_cluster_health_alarm_untracked_in_fm_clears(self):
+        mock_alarm, _, tracked = self._run_clear_k8s_health_alarm(
+            True, False, in_fm=True)
+        mock_alarm.assert_called_once_with(fm_constants.FM_ALARM_STATE_CLEAR)
+        self.assertFalse(tracked)
+
+    def test_clear_k8s_cluster_health_alarm_unhealthy_keeps_alarm(self):
+        mock_alarm, _, tracked = self._run_clear_k8s_health_alarm(
+            False, True, in_fm=True)
+        mock_alarm.assert_not_called()
+        self.assertTrue(tracked)
+
+    def test_clear_k8s_cluster_health_alarm_not_raised_no_probe(self):
+        mock_alarm, mock_health, _ = self._run_clear_k8s_health_alarm(
+            True, False)
+        mock_alarm.assert_not_called()
+        mock_health.assert_not_called()
+
 
 class TestOpenbaoCertificateInstall(base.DbTestCase):
     """Tests for the CERT_MODE_OPENBAO branch of

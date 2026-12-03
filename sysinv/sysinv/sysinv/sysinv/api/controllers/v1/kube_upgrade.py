@@ -385,6 +385,11 @@ class KubeUpgradeController(rest.RestController):
             service_affecting=False)
         fm_api.FaultAPIs().set_fault(fault)
 
+        # A stale k8s health alarm can block later upgrade steps that wait
+        # for alarms to clear, e.g. in an orchestrated upgrade
+        pecan.request.rpcapi.clear_k8s_cluster_health_alarm(
+            pecan.request.context)
+
         # Set the new kubeadm version in the DB.
         # This will not actually change the executable version until we apply a
         # puppet manifest that makes use of it.

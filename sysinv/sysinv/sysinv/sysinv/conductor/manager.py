@@ -8404,11 +8404,19 @@ class ConductorManager(service.PeriodicService):
             LOG.debug("_audit_kubernetes_cluster_health skip")
             return
 
-        # Skip kubernetes nodes audit when K8S upgrade is in progress.
-        # The kube-apiserver will not be available during kube-upgrade-abort operation.
+        # Kept simple on purpose: no health check while a K8S upgrade works on
+        # the control plane, where an outage is expected. An alarm left from
+        # before the upgrade is cleared, since it would block the upgrade.
+        # FM is queried rather than the in-memory flag, so an alarm this
+        # conductor did not raise, e.g. raised on the other controller
+        # before a swact, is also cleared.
         try:
             self.verify_k8s_upgrade_not_in_progress()
         except Exception:
+            if self._is_k8s_down_alarm_raised():
+                LOG.info("k8s Upgrade in progress - clearing k8s cluster health alarm")
+                self._update_k8s_cluster_alarm(fm_constants.FM_ALARM_STATE_CLEAR)
+                self._clear_tracked_alarm(fm_constants.FM_ALARM_ID_K8S_CLUSTER_DOWN)
             LOG.info("k8s Upgrade in progress - _audit_kubernetes_cluster_health skip "
                      "activity")
             return
@@ -8432,6 +8440,28 @@ class ConductorManager(service.PeriodicService):
                     self._set_tracked_alarm(fm_constants.FM_ALARM_ID_K8S_CLUSTER_DOWN)
         except Exception:
             LOG.warn("Unable to fetch Kubernetes nodes status - _audit_kubernetes_nodes")
+
+    def clear_k8s_cluster_health_alarm(self, context):
+        """Clear a stale k8s cluster health alarm if the cluster is healthy.
+
+        FM is queried rather than the in-memory flag, to cover an alarm
+        raised before a swact.
+
+        :param context: request context
+        """
+        if not self._is_k8s_down_alarm_raised():
+            return
+        if kubernetes.k8s_wait_for_endpoints_health(tries=1):
+            LOG.info("Clearing k8s cluster health alarm at k8s upgrade start")
+            self._update_k8s_cluster_alarm(fm_constants.FM_ALARM_STATE_CLEAR)
+            self._clear_tracked_alarm(fm_constants.FM_ALARM_ID_K8S_CLUSTER_DOWN)
+
+    def _is_k8s_down_alarm_raised(self):
+        """Return True if FM holds the k8s cluster down alarm."""
+        entity_instance_id = "%s=%s" % (fm_constants.FM_ENTITY_TYPE_K8S,
+                                        "k8s-health-check-failed")
+        return self.fm_api.get_fault(fm_constants.FM_ALARM_ID_K8S_CLUSTER_DOWN,
+                                     entity_instance_id) is not None
 
     @periodic_task.periodic_task(spacing=CONF.conductor_periodic_task_intervals.kubernetes_labels)
     def _audit_kubernetes_labels(self, context):

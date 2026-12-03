@@ -2129,6 +2129,15 @@ class ConductorAPI(sysinv.openstack.common.rpc.proxy.RpcProxy):
                                                 is_first_master=is_first_master,
                                                 success=success))
 
+    def clear_k8s_cluster_health_alarm(self, context):
+        """Asynchronously, have the conductor clear a stale k8s cluster
+        health alarm if the cluster is healthy.
+
+        :param context: request context
+        """
+        return self.cast(context, self.make_msg(
+            'clear_k8s_cluster_health_alarm'))
+
     def kube_upgrade_control_plane(self, context, host_uuid):
         """Asynchronously, have the conductor upgrade the kubernetes control
         plane on this host.

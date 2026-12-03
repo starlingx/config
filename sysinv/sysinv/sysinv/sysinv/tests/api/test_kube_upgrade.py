@@ -82,6 +82,7 @@ class FakeConductorAPI(object):
         self.evaluate_apps_reapply = mock.MagicMock()
         self.remove_kube_control_plane_backup = mock.MagicMock()
         self.kube_delete_container_images = mock.MagicMock()
+        self.clear_k8s_cluster_health_alarm = mock.MagicMock()
         self.service = ConductorManager('test-host', 'test-topic')
 
     def get_system_health(self, context, force=False, upgrade=False,
@@ -249,6 +250,10 @@ class TestPostKubeUpgradeSimplex(TestKubeUpgrade,
         self.assertEqual(result.json['to_version'], 'v1.43.3')
         self.assertEqual(result.json['state'],
                          kubernetes.KUBE_UPGRADE_STARTED)
+
+        # the stale k8s health alarm clear is requested at upgrade start
+        self.fake_conductor_api.clear_k8s_cluster_health_alarm.\
+            assert_called_once()
 
         # see if kubeadm_version was changed in DB
         kube_cmd_version = self.dbapi.kube_cmd_version_get()
