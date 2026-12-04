@@ -21587,7 +21587,8 @@ class ConductorManager(service.PeriodicService):
         return images
 
     def _generate_k8s_manifests_and_apply(
-            self, full_source_path, full_destination_path, is_template=False, values=None):
+            self, full_source_path, full_destination_path, is_template=False, values=None,
+            patch_resource=None):
         """Private method to generate k8s manifests and apply them using kubectl
 
         This method either renders a Jinja template with specified values or
@@ -21602,6 +21603,9 @@ class ConductorManager(service.PeriodicService):
                                       False otherwise
         :param: values(optional): dictionary of key:value pairs to be rendered if
                                   is_template=True
+        :param: patch_resource(optional): <kind>/<name> of an existing resource
+                                  to merge patch with the manifest instead
+                                  of applying it
 
         :returns: True upon success False upon failure.
         """
@@ -21636,7 +21640,10 @@ class ConductorManager(service.PeriodicService):
                               % (rendered_string, full_destination_path, e))
                     return False
         try:
-            kubernetes.kubectl_apply(full_destination_path)
+            if patch_resource:
+                kubernetes.kubectl_merge_patch(patch_resource, full_destination_path)
+            else:
+                kubernetes.kubectl_apply(full_destination_path)
         except Exception as ex:
             LOG.error(ex)
             return False
@@ -22111,6 +22118,16 @@ class ConductorManager(service.PeriodicService):
                                                 "calico-node: %s" % str(e))
 
         if LooseVersion(kube_version) >= LooseVersion('v1.35.2'):
+            # Merge patch an existing Installation: a client-side apply would
+            # prune the bootstrap fields (flexVolumePath, ipPools, ...) that
+            # the update manifest does not carry. Fields dropped from the
+            # update manifest are kept; set them to null to remove them.
+            installation_patch_resource = None
+            if self._kube.get_clusterwide_custom_resource(
+                    'operator.tigera.io', 'v1', 'installations', 'default'):
+                installation_patch_resource = 'installations.operator.tigera.io/default'
+                LOG.info("Calico Installation exists, the update manifest is applied "
+                         "as a merge patch.")
             # Phase 1: Apply operator first
             calico_entry = [
                 [f"{version_subpath}/calico-operator.yaml.j2",
@@ -22119,9 +22136,10 @@ class ConductorManager(service.PeriodicService):
             # Phase 2: Custom resources and felix (applied after operator is ready)
             calico_cr_entries = [
                 [f"{version_subpath}/calico-felix-config.yaml.j2",
-                'update_calico-felix-config.yaml', True, calico_cni_template_variables],
+                'update_calico-felix-config.yaml', True, calico_cni_template_variables, None],
                 [f"{version_subpath}/calico-custom-resources-update.yaml.j2",
-                'update_calico-custom-resources.yaml', True, calico_cni_template_variables],
+                'update_calico-custom-resources.yaml', True, calico_cni_template_variables,
+                installation_patch_resource],
             ]
         else:
             calico_entry = [
@@ -22233,20 +22251,22 @@ class ConductorManager(service.PeriodicService):
 
         dispatch_list_phase2 = [*calico_cr_entries,
                                 [f"{version_subpath}/multus-cni.yaml.j2", 'update_multus.yaml', True,
-                                multus_cni_template_variables],
+                                multus_cni_template_variables, None],
                                 [f"{version_subpath}/sriov-cni.yaml.j2", 'update_sriov-cni.yaml', True,
-                                sriov_cni_template_variables],
+                                sriov_cni_template_variables, None],
                                 [f"{version_subpath}/sriov-plugin.yaml.j2",
                                 'update_sriovdp-daemonset.yaml', True,
-                                sriov_plugin_template_variables]]
+                                sriov_plugin_template_variables, None]]
 
         for data in dispatch_list_phase2:
             source_template_path = os.path.join(full_template_path, data[0])
             dest_manifest_path = os.path.join(kubernetes.KUBERNETES_CONF_DIR, data[1])
             is_template = data[2]
             values = data[3]
+            patch_resource = data[4]
             if self._generate_k8s_manifests_and_apply(source_template_path, dest_manifest_path,
-                                                    is_template=is_template, values=values):
+                                                    is_template=is_template, values=values,
+                                                    patch_resource=patch_resource):
                 LOG.info("Kubernetes networking component [%s] upgraded successfully."
                         % (re.split('update_|\.', data[1])[1]))
             else:

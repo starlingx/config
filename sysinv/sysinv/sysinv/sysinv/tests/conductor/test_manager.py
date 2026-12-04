@@ -4009,13 +4009,15 @@ class ManagerTestCase(base.DbTestCase):
         captured_calico_ctx = {}
         orig_gen = self.service._generate_k8s_manifests_and_apply
 
-        def _gen_wrapper(source_template_path, dest_manifest_path, *, is_template=False, values=None):
+        def _gen_wrapper(source_template_path, dest_manifest_path, *, is_template=False, values=None,
+                         patch_resource=None):
             # Sufficient to assert values only for calico.
             if os.path.basename(str(dest_manifest_path)) == 'update_calico.yaml':
                 captured_calico_ctx['ctx'] = values
             # Invoke the actual method to maintain the normal flow
             return orig_gen(source_template_path, dest_manifest_path,
-                            is_template=is_template, values=values)
+                            is_template=is_template, values=values,
+                            patch_resource=patch_resource)
 
         p = mock.patch.object(self.service, '_generate_k8s_manifests_and_apply', side_effect=_gen_wrapper)
         p.start()
@@ -4207,13 +4209,15 @@ class ManagerTestCase(base.DbTestCase):
         captured_calico_ctx = {}
         orig_gen = self.service._generate_k8s_manifests_and_apply
 
-        def _gen_wrapper(source_template_path, dest_manifest_path, *, is_template=False, values=None):
+        def _gen_wrapper(source_template_path, dest_manifest_path, *, is_template=False, values=None,
+                         patch_resource=None):
             # Sufficient to assert values only for calico.
             if os.path.basename(str(dest_manifest_path)) == 'update_calico.yaml':
                 captured_calico_ctx['ctx'] = values
             # Invoke the actual method to maintain the normal flow
             return orig_gen(source_template_path, dest_manifest_path,
-                            is_template=is_template, values=values)
+                            is_template=is_template, values=values,
+                            patch_resource=patch_resource)
 
         p = mock.patch.object(self.service, '_generate_k8s_manifests_and_apply', side_effect=_gen_wrapper)
         p.start()
@@ -4407,13 +4411,15 @@ class ManagerTestCase(base.DbTestCase):
         captured_calico_ctx = {}
         orig_gen = self.service._generate_k8s_manifests_and_apply
 
-        def _gen_wrapper(source_template_path, dest_manifest_path, *, is_template=False, values=None):
+        def _gen_wrapper(source_template_path, dest_manifest_path, *, is_template=False, values=None,
+                         patch_resource=None):
             # Sufficient to assert values only for calico.
             if os.path.basename(str(dest_manifest_path)) == 'update_calico.yaml':
                 captured_calico_ctx['ctx'] = values
             # Invoke the actual method to maintain the normal flow
             return orig_gen(source_template_path, dest_manifest_path,
-                            is_template=is_template, values=values)
+                            is_template=is_template, values=values,
+                            patch_resource=patch_resource)
 
         p = mock.patch.object(self.service, '_generate_k8s_manifests_and_apply', side_effect=_gen_wrapper)
         p.start()
@@ -14027,7 +14033,8 @@ class ManagerTestCase(base.DbTestCase):
 
     # Calico Operator path tests (k8s >= v1.35.2)
     def _setup_operator_test_mocks(self, network_images, image_download_result,
-                                   upgrade_overrides_file_exists, upgrade_overrides):
+                                   upgrade_overrides_file_exists, upgrade_overrides,
+                                   installation=None):
         """Common mock setup for operator path tests"""
         mocks = {}
 
@@ -14108,6 +14115,11 @@ class ManagerTestCase(base.DbTestCase):
         p.start()
         self.addCleanup(p.stop)
 
+        mocks['kubectl_merge_patch'] = mock.MagicMock()
+        p = mock.patch('sysinv.common.kubernetes.kubectl_merge_patch', mocks['kubectl_merge_patch'])
+        p.start()
+        self.addCleanup(p.stop)
+
         mocks['os_remove'] = mock.MagicMock()
         p = mock.patch('os.remove', mocks['os_remove'])
         p.start()
@@ -14116,6 +14128,11 @@ class ManagerTestCase(base.DbTestCase):
         # Initialize _kube
         if self.service._kube is None:
             self.service._kube = mock.MagicMock()
+
+        mocks['get_cr'] = mock.MagicMock(return_value=installation)
+        p = mock.patch.object(self.service._kube, 'get_clusterwide_custom_resource', mocks['get_cr'])
+        p.start()
+        self.addCleanup(p.stop)
 
         mocks['create_ns'] = mock.MagicMock()
         p = mock.patch.object(self.service._kube, 'kube_create_namespace', mocks['create_ns'])
@@ -14140,11 +14157,13 @@ class ManagerTestCase(base.DbTestCase):
         captured_calico_ctx = {}
         orig_gen = self.service._generate_k8s_manifests_and_apply
 
-        def _gen_wrapper(source_template_path, dest_manifest_path, *, is_template=False, values=None):
+        def _gen_wrapper(source_template_path, dest_manifest_path, *, is_template=False, values=None,
+                         patch_resource=None):
             if os.path.basename(str(dest_manifest_path)) == 'update_calico-operator.yaml':
                 captured_calico_ctx['ctx'] = values
             return orig_gen(source_template_path, dest_manifest_path,
-                            is_template=is_template, values=values)
+                            is_template=is_template, values=values,
+                            patch_resource=patch_resource)
 
         p = mock.patch.object(self.service, '_generate_k8s_manifests_and_apply', side_effect=_gen_wrapper)
         p.start()
@@ -14201,6 +14220,7 @@ class ManagerTestCase(base.DbTestCase):
         mocks['copy_secret'].assert_any_call('registry-local-secret', 'kube-system', 'tigera-operator')
         self.assertEqual(mocks['render'].call_count, 7)
         self.assertEqual(mocks['kubectl_apply'].call_count, 8)
+        mocks['kubectl_merge_patch'].assert_not_called()
 
         updated_upgrade = self.dbapi.kube_upgrade_get_one()
         self.assertEqual(updated_upgrade.state, kubernetes.KUBE_UPGRADED_NETWORKING)
@@ -14210,6 +14230,45 @@ class ManagerTestCase(base.DbTestCase):
         self.assertEqual(ctx.get('cluster_network_ipv4'), '172.16.0.0/16')
         self.assertIsNone(ctx.get('cluster_network_ipv6'))
         self.assertEqual(ctx.get('tigera_operator_img'), 'fake_tigera_operator_img')
+
+    def test_kube_upgrade_networking_success_calico_operator_installation_exists(self):
+        """Test an existing Calico Installation is merge patched, not applied"""
+        config_uuid = str(uuid.uuid4())
+        self._create_test_ihost(
+            personality=constants.CONTROLLER, hostname='controller-0',
+            uuid=str(uuid.uuid4()), config_status=None,
+            config_applied=config_uuid, config_target=config_uuid,
+            invprovision=constants.PROVISIONED,
+            administrative=constants.ADMIN_UNLOCKED,
+            operational=constants.OPERATIONAL_ENABLED,
+            availability=constants.AVAILABILITY_ONLINE)
+
+        FROM_VERSION = 'v1.35.2'
+        TO_VERSION = 'v1.36.5'
+        upgrade_overrides = {"cluster_pod_subnet": "172.16.0.0/16",
+                             "cluster_host_floating_address": "192.168.206.1",
+                             "cluster_host_node_0_address": "192.168.206.2"}
+
+        utils.create_test_kube_upgrade(from_version=FROM_VERSION, to_version=TO_VERSION,
+                                       state=kubernetes.KUBE_UPGRADING_NETWORKING)
+
+        mocks = self._setup_operator_test_mocks(
+            self._get_calico_operator_network_images(), True, True, upgrade_overrides,
+            installation={'metadata': {'name': 'default'}})
+
+        self.service.kube_upgrade_networking(self.context, TO_VERSION)
+
+        cr_manifest = os.path.join(kubernetes.KUBERNETES_CONF_DIR,
+                                   'update_calico-custom-resources.yaml')
+        mocks['get_cr'].assert_called_once_with(
+            'operator.tigera.io', 'v1', 'installations', 'default')
+        mocks['kubectl_merge_patch'].assert_called_once_with(
+            'installations.operator.tigera.io/default', cr_manifest)
+        self.assertNotIn(mock.call(cr_manifest), mocks['kubectl_apply'].call_args_list)
+        self.assertEqual(mocks['kubectl_apply'].call_count, 7)
+
+        updated_upgrade = self.dbapi.kube_upgrade_get_one()
+        self.assertEqual(updated_upgrade.state, kubernetes.KUBE_UPGRADED_NETWORKING)
 
     def test_kube_upgrade_networking_success_calico_operator_ipv6(self):
         """Test kubernetes networking upgrade with Calico operator (ipv6, >= v1.35.2)"""
