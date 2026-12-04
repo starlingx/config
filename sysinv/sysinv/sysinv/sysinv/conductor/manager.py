@@ -300,6 +300,14 @@ LOCK_IMAGE_PULL = 'image_pull_'
 MAX_UPTIME_TO_CLEAR_REBOOT_REQUIRED = 1200
 MAX_APP_OPERATIONS_PER_PLATFORM_CORE = 2
 
+# kube-apiserver wait before the LVM snapshot restore lifecycle hooks:
+# 30 tries with 29 sleeps of 5 s, about 145 s while the connection is
+# refused; up to 295 s if every probe reaches its 5 s timeout, which
+# is close to rpcapi.RPC_TIMEOUT (300 s).
+APP_LVM_RESTORE_APISERVER_WAIT_TRIES = 30
+APP_LVM_RESTORE_APISERVER_WAIT_SLEEP = 5
+APP_LVM_RESTORE_APISERVER_WAIT_TIMEOUT = 5
+
 # Keystone users whose passwords change are monitored by keystone listener, and
 # the puppet classes to update the service after the passwords change.
 # TODO(yuxing): there are still several keystone users are not covered by this
@@ -20423,6 +20431,18 @@ class ConductorManager(service.PeriodicService):
 
         if not applied_apps:
             return True
+
+        # On a combined Platform and Kubernetes rollback the static pod
+        # manifests are restored just before this runs, so kube-apiserver
+        # may be restarting. Wait once here rather than let each app hook
+        # fail on a refused connection.
+        if not kubernetes.k8s_health_check(
+                tries=APP_LVM_RESTORE_APISERVER_WAIT_TRIES,
+                try_sleep=APP_LVM_RESTORE_APISERVER_WAIT_SLEEP,
+                timeout=APP_LVM_RESTORE_APISERVER_WAIT_TIMEOUT):
+            LOG.error("kube-apiserver is not ready, cannot run the LVM "
+                      "snapshot restore lifecycle hook on the applied apps")
+            return False
 
         available_workers = cutils.get_platform_core_count(self.dbapi) * \
             self._get_max_app_operations()

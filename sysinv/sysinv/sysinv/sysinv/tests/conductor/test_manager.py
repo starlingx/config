@@ -14758,6 +14758,54 @@ class ManagerTestCaseInternal(base.BaseHostTestCase):
 
         self.assertEqual(0, collisions)
 
+    def _run_lvm_snapshot_restore(self, apps, apiserver_ready):
+        with mock.patch.object(self.service.dbapi,
+                               'kube_app_get_all_by_status',
+                               return_value=apps), \
+                mock.patch.object(kubernetes, 'k8s_health_check',
+                                  return_value=apiserver_ready) as mock_wait, \
+                mock.patch.object(cutils, 'get_platform_core_count',
+                                  return_value=2), \
+                mock.patch.object(self.service, '_get_max_app_operations',
+                                  return_value=2), \
+                mock.patch.object(self.service,
+                                  '_trigger_single_app_lvm_snapshot_restore',
+                                  return_value=True) as mock_hook:
+            result = self.service.trigger_lvm_snapshot_restore_lifecycle(
+                context.get_admin_context(), '26.10', '25.09')
+        return result, mock_wait, mock_hook
+
+    def test_lvm_snapshot_restore_waits_for_apiserver(self):
+        app = mock.MagicMock()
+        app.name = 'rook-ceph'
+        result, mock_wait, mock_hook = self._run_lvm_snapshot_restore(
+            [app], True)
+        self.assertTrue(result)
+        mock_wait.assert_called_once_with(
+            tries=manager.APP_LVM_RESTORE_APISERVER_WAIT_TRIES,
+            try_sleep=manager.APP_LVM_RESTORE_APISERVER_WAIT_SLEEP,
+            timeout=manager.APP_LVM_RESTORE_APISERVER_WAIT_TIMEOUT)
+        mock_hook.assert_called_once()
+
+    def test_lvm_snapshot_restore_apiserver_not_ready_no_hooks(self):
+        app = mock.MagicMock()
+        app.name = 'rook-ceph'
+        with mock.patch.object(manager.LOG, 'error') as mock_log:
+            result, _, mock_hook = self._run_lvm_snapshot_restore(
+                [app], False)
+        self.assertFalse(result)
+        mock_hook.assert_not_called()
+        mock_log.assert_called_once_with(
+            "kube-apiserver is not ready, cannot run the LVM snapshot "
+            "restore lifecycle hook on the applied apps")
+
+    def test_lvm_snapshot_restore_no_apps_no_wait(self):
+        result, mock_wait, mock_hook = self._run_lvm_snapshot_restore(
+            [], False)
+        self.assertTrue(result)
+        mock_wait.assert_not_called()
+        mock_hook.assert_not_called()
+
 
 class TestOpenbaoCertificateInstall(base.DbTestCase):
     """Tests for the CERT_MODE_OPENBAO branch of
