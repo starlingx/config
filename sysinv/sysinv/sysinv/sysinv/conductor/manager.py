@@ -24141,8 +24141,21 @@ class ConductorManager(service.PeriodicService):
             # K8s 1.35+ enforces imagePullSecrets for cached images,
             # breaking pods without credentials.
             # Set imagePullCredentialsVerificationPolicy to NeverVerify.
+            # The policy needs the KubeletEnsureSecretPulledImages gate on
+            # 1.33/1.34 kubelets, which may restart before being upgraded.
+            # The gate is unknown before 1.33 and on by default from 1.35;
+            # remove it once no kubelet needs it.
             if LooseVersion(target_version) >= LooseVersion('v1.35.0'):
                 kubelet_config['imagePullCredentialsVerificationPolicy'] = 'NeverVerify'
+                versions = self._kube.kube_get_kubelet_versions().values()
+                min_kubelet = min(LooseVersion(v.lstrip('v')) for v in versions)
+                gates = kubelet_config.setdefault('featureGates', {})
+                if LooseVersion('1.33.0') <= min_kubelet < LooseVersion('1.35.0'):
+                    gates['KubeletEnsureSecretPulledImages'] = True
+                else:
+                    gates.pop('KubeletEnsureSecretPulledImages', None)
+                if not gates:
+                    kubelet_config.pop('featureGates', None)
 
             # Re-format the embedded entry.
             outstream = StringIO()
