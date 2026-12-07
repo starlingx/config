@@ -13406,6 +13406,142 @@ class ManagerTestCase(base.DbTestCase):
         self.assertEqual(constants.RUNTIME_CONFIG_STATE_RETRIED,
                          updated_rc.state)
 
+    def _create_stale_pending_runtime_config(self, host, config_uuid):
+        rc = self.dbapi.runtime_config_create({
+            'config_uuid': config_uuid,
+            'config_dict': json.dumps({
+                'personalities': [constants.CONTROLLER, constants.WORKER],
+                'classes': self.GRUB_RUNTIME_CLASSES,
+                'config_type': manager.CONFIG_APPLY_RUNTIME_MANIFEST,
+            }),
+            'forihostid': host.id,
+            'state': constants.RUNTIME_CONFIG_STATE_PENDING,
+        })
+        stale_created_at = (
+            timeutils.utcnow() - datetime.timedelta(
+                seconds=constants.RUNTIME_CONFIG_APPLY_TIMEOUT_IN_SECS + 100))
+        from sysinv.db.sqlalchemy import api as db_sqlalchemy_api
+        from sysinv.db.sqlalchemy import models as db_models
+        with db_sqlalchemy_api._session_for_write() as session:
+            session.query(db_models.RuntimeConfig).filter_by(
+                id=rc.id).update({'created_at': stale_created_at})
+        return rc
+
+    @mock.patch('sysinv.conductor.manager.'
+                'ConductorManager._update_host_deferred_runtime_config')
+    def test_audit_pending_runtime_config_raises_alarm_before_retry(
+            self, mock_deferred_config):
+        # The 250.001 alarm must be raised when the stale row
+        # moves config_target, before the manifest is replayed.
+        host = self._create_test_worker_ihost()
+        config_uuid = str(uuid.uuid4())
+        self._create_stale_pending_runtime_config(host, config_uuid)
+        self.assertFalse(self.alarm_raised)
+        alarm_state_at_retry = []
+        mock_deferred_config.side_effect = (
+            lambda *args, **kwargs: alarm_state_at_retry.append(
+                self.alarm_raised))
+        self.service._audit_pending_runtime_config()
+        updated_host = self.dbapi.ihost_get(host.uuid)
+        self.assertEqual(config_uuid, updated_host.config_target)
+        self.assertNotEqual(updated_host.config_applied,
+                            updated_host.config_target)
+        self.assertEqual([True], alarm_state_at_retry)
+        self.assertTrue(self.alarm_raised)
+        mock_deferred_config.assert_called_once()
+        self.assertEqual(
+            constants.RUNTIME_CONFIG_STATE_RETRIED,
+            self.dbapi.runtime_config_get(
+                config_uuid, host_id=host.id).state)
+
+    @mock.patch('sysinv.conductor.manager.'
+                'ConductorManager._update_host_deferred_runtime_config')
+    def test_audit_pending_runtime_config_target_already_set(
+            self, mock_deferred_config):
+        # No target change and no alarm evaluation when the
+        # host target already equals the row config_uuid.
+        host = self._create_test_worker_ihost()
+        config_uuid = str(uuid.uuid4())
+        self.dbapi.ihost_update(host.uuid, {'config_target': config_uuid})
+        self._create_stale_pending_runtime_config(host, config_uuid)
+        with mock.patch.object(
+                self.service, '_update_host_config_target') as mock_target:
+            self.service._audit_pending_runtime_config()
+        mock_target.assert_not_called()
+        self.assertEqual(config_uuid,
+                         self.dbapi.ihost_get(host.uuid).config_target)
+        mock_deferred_config.assert_called_once()
+        self.assertEqual(
+            constants.RUNTIME_CONFIG_STATE_RETRIED,
+            self.dbapi.runtime_config_get(
+                config_uuid, host_id=host.id).state)
+
+    @mock.patch('sysinv.conductor.manager.'
+                'ConductorManager._update_host_deferred_runtime_config')
+    def test_audit_pending_runtime_config_replay_applied_clears_alarm(
+            self, mock_deferred_config):
+        # Replayed config reported as applied clears 250.001.
+        host = self._create_test_worker_ihost()
+        config_uuid = str(uuid.uuid4())
+        self._create_stale_pending_runtime_config(host, config_uuid)
+        self.service._audit_pending_runtime_config()
+        self.assertTrue(self.alarm_raised)
+        updated_host = self.dbapi.ihost_get(host.uuid)
+        self.service._update_host_config_applied(
+            self.context, updated_host, config_uuid)
+        updated_host = self.dbapi.ihost_get(host.uuid)
+        self.assertEqual(config_uuid, updated_host.config_applied)
+        self.assertEqual(updated_host.config_target,
+                         updated_host.config_applied)
+        self.assertFalse(self.alarm_raised)
+
+    @mock.patch('sysinv.conductor.manager.'
+                'ConductorManager._update_host_deferred_runtime_config')
+    def test_audit_pending_runtime_config_inherits_reboot_required(
+            self, mock_deferred_config):
+        # A pending reboot-required target is inherited by the
+        # replayed (non-reboot) config, and the alarm clears once the
+        # agent reports applied == target.
+        host = self._create_test_worker_ihost()
+        reboot_target = self.service._config_set_reboot_required(
+            uuid.uuid4())
+        self.dbapi.ihost_update(host.uuid, {'config_target': reboot_target})
+        config_uuid = str(uuid.uuid4())
+        self._create_stale_pending_runtime_config(host, config_uuid)
+        self.service._audit_pending_runtime_config()
+        updated_host = self.dbapi.ihost_get(host.uuid)
+        self.assertEqual(
+            self.service._config_set_reboot_required(config_uuid),
+            updated_host.config_target)
+        self.assertTrue(self.alarm_raised)
+        self.service._update_host_config_applied(
+            self.context, updated_host, updated_host.config_target)
+        updated_host = self.dbapi.ihost_get(host.uuid)
+        self.assertEqual(updated_host.config_target,
+                         updated_host.config_applied)
+        self.assertFalse(self.alarm_raised)
+
+    @mock.patch('sysinv.conductor.manager.'
+                'ConductorManager._update_host_deferred_runtime_config')
+    def test_audit_pending_runtime_config_initial_config_incomplete(
+            self, mock_deferred_config):
+        # Before initial config is complete the target still
+        # moves, no alarm is evaluated and the row is still retried.
+        host = self._create_test_worker_ihost()
+        config_uuid = str(uuid.uuid4())
+        self._create_stale_pending_runtime_config(host, config_uuid)
+        with mock.patch.object(cutils, 'is_initial_config_complete',
+                               return_value=False):
+            self.service._audit_pending_runtime_config()
+        self.assertEqual(config_uuid,
+                         self.dbapi.ihost_get(host.uuid).config_target)
+        self.assertFalse(self.alarm_raised)
+        mock_deferred_config.assert_called_once()
+        self.assertEqual(
+            constants.RUNTIME_CONFIG_STATE_RETRIED,
+            self.dbapi.runtime_config_get(
+                config_uuid, host_id=host.id).state)
+
     @mock.patch('sysinv.conductor.manager.'
                 'ConductorManager._update_host_deferred_runtime_config')
     def test_audit_config_out_of_date_hosts_skips_offline_host(
