@@ -2003,6 +2003,16 @@ SSL_CERT_CA_LIST_SHARED_DIR = os.path.join(tsc.CONFIG_PATH, "ssl_ca")
 
 KUBERNETES_PKI_SHARED_DIR = os.path.join(tsc.CONFIG_PATH, "kubernetes/pki")
 
+# Default OpenStack certificate paths. The platform no longer installs
+# certificates there, but stx-openstack application versions released
+# before the removal of the openstack certificate install path still read
+# these constants from their plugins. Keep them so that those versions
+# keep working on newer platform releases until they are updated.
+CERT_OPENSTACK_DIR = "/etc/ssl/private/openstack"
+OPENSTACK_CERT_FILE = os.path.join(CERT_OPENSTACK_DIR, CERT_FILE)
+OPENSTACK_CERT_KEY_FILE = os.path.join(CERT_OPENSTACK_DIR, CERT_KEY_FILE)
+OPENSTACK_CERT_CA_FILE = os.path.join(CERT_OPENSTACK_DIR, CERT_CA_FILE)
+
 OPENBAO_CERT_DIR = "/etc/openbao/certs/"
 OPENBAO_CERT_FILE = os.path.join(OPENBAO_CERT_DIR, "openbao-cert.crt")
 OPENBAO_KEY_FILE = os.path.join(OPENBAO_CERT_DIR, "openbao-cert.key")
