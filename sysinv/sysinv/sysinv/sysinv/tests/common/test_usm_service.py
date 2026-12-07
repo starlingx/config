@@ -8,8 +8,6 @@ from six.moves.urllib.error import URLError
 from unittest import TestCase
 from unittest import mock
 from sysinv.common import constants
-from sysinv.common import exception
-from sysinv.common import usm_service as usm_service_module
 from sysinv.common.usm_service import get_platform_upgrade
 from sysinv.common.usm_service import get_usm_endpoint
 from sysinv.common.usm_service import is_deploy_in_progress
@@ -37,40 +35,6 @@ class TestUSMService(TestCase):
         result = get_platform_upgrade(mock_dbapi)
 
         self.assertEqual(result, expected_response)
-
-    @mock.patch('sysinv.common.usm_service.is_usm_authapi_ready', lambda: True)
-    @mock.patch('sysinv.common.usm_service.get_region_name', lambda dbapi: 'RegionOne')
-    @mock.patch('sysinv.common.usm_service.get_software_upgrade')
-    def test_unreadable_state_raises_notfound_during_migration(
-            self, mock_get_software_upgrade):
-        # USM is unreachable (raises) and there is no cache, while the SX-to-DX
-        # migration capability is set: treat it as "no upgrade" (NotFound) so
-        # the conversion unlock is not blocked.
-        usm_service_module.usm_upgrade = {"upgrade": None, "retrieved_at": None}
-        mock_get_software_upgrade.side_effect = URLError("USM unreachable")
-        dbapi = mock.Mock()
-        dbapi.isystem_get_one.return_value.capabilities = {
-            'simplex_to_duplex_migration': True}
-
-        self.assertRaises(exception.NotFound,
-                          get_platform_upgrade, dbapi, timeout=1)
-
-    @mock.patch('sysinv.common.usm_service.is_usm_authapi_ready', lambda: True)
-    @mock.patch('sysinv.common.usm_service.get_region_name', lambda dbapi: 'RegionOne')
-    @mock.patch('sysinv.common.usm_service.get_software_upgrade')
-    def test_unreadable_state_raises_hard_error_without_migration(
-            self, mock_get_software_upgrade):
-        # USM is unreachable (raises) and there is no cache, with no migration
-        # capability set (incl. a plain AIO-SX upgrade): keep the hard error so
-        # a caller such as host-unlock does not proceed assuming there is no
-        # upgrade when the state is unknown.
-        usm_service_module.usm_upgrade = {"upgrade": None, "retrieved_at": None}
-        mock_get_software_upgrade.side_effect = URLError("USM unreachable")
-        dbapi = mock.Mock()
-        dbapi.isystem_get_one.return_value.capabilities = {}
-
-        self.assertRaises(exception.CannotQueryPlatformUpgrade,
-                          get_platform_upgrade, dbapi, timeout=1)
 
     @mock.patch('sysinv.common.usm_service.get_usm_endpoint')
     @mock.patch('sysinv.common.usm_service._get_token')

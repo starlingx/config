@@ -15895,9 +15895,8 @@ class EtcdFloatingMemberTestCase(base.DbTestCase):
 
     Covers:
       - the member is registered as a learner, never as a voter
-      - it is promoted once its endpoint answers and controller-1 is present
+      - it is promoted once its endpoint answers
       - an endpoint that never answers leaves it a learner
-      - a serving member is held as a learner while only controller-0 exists
       - an already-registered member is not registered twice
       - IPv6 addresses are bracketed per RFC 2732
     """
@@ -15916,32 +15915,18 @@ class EtcdFloatingMemberTestCase(base.DbTestCase):
         p.start()
         self.addCleanup(p.stop)
 
-    def _create_two_controllers(self):
-        # The floating member is only promoted once a second controller
-        # exists, so the promotion tests must set that up first.
-        for name in ('controller-0', 'controller-1'):
-            dbutils.create_test_ihost(
-                personality=constants.CONTROLLER,
-                hostname=name,
-                uuid=str(uuid.uuid4()),
-                mgmt_mac='00:11:22:33:45:%s' % name[-1] + '5',
-                invprovision=constants.PROVISIONED)
-
     @mock.patch('sysinv.common.etcd.promote_member')
     @mock.patch('sysinv.common.etcd.wait_for_endpoint', return_value=True)
     @mock.patch('sysinv.common.etcd.add_member')
     @mock.patch('sysinv.common.etcd.member_exists', return_value=False)
     def test_the_member_is_registered_as_a_learner(
             self, mock_exists, mock_add, mock_wait, mock_promote):
-        self._create_two_controllers()
-
         result = self.service.add_floating_etcd_member(self.context)
 
         mock_add.assert_called_once_with(
             etcd.ETCD_FLOATING_NAME, 'https://192.168.206.1:2380',
             learner=True)
-        # Promotion is left to _reconcile_etcd_learners().
-        mock_promote.assert_not_called()
+        mock_promote.assert_called_once_with(etcd.ETCD_FLOATING_NAME)
         self.assertTrue(result)
 
     @mock.patch('sysinv.common.etcd.promote_member')
@@ -15963,12 +15948,11 @@ class EtcdFloatingMemberTestCase(base.DbTestCase):
     def test_an_existing_member_is_not_registered_twice(
             self, mock_exists, mock_add, mock_wait, mock_promote):
         # The audit repeats this call.
-        self._create_two_controllers()
-
         self.service.add_floating_etcd_member(self.context)
 
         mock_add.assert_not_called()
-        mock_promote.assert_not_called()
+        # An existing member may still be a learner.
+        mock_promote.assert_called_once_with(etcd.ETCD_FLOATING_NAME)
 
     @mock.patch('sysinv.common.etcd.promote_member')
     @mock.patch('sysinv.common.etcd.wait_for_endpoint', return_value=True)
@@ -16360,26 +16344,11 @@ class EtcdLearnerPromotionTestCase(base.DbTestCase):
                 'clientURLs': ['https://%s:2379' % address],
                 'isLearner': is_learner}
 
-    def _create_two_controllers(self):
-        # A duplex system has both controllers in the inventory. The floating
-        # etcd learner is only promoted once a second controller exists, so
-        # the promotion tests must set this precondition up.
-        for name in ('controller-0', 'controller-1'):
-            dbutils.create_test_ihost(
-                personality=constants.CONTROLLER,
-                hostname=name,
-                uuid=str(uuid.uuid4()),
-                mgmt_mac='00:11:22:33:44:%s' % name[-1] + '5',
-                invprovision=constants.PROVISIONED)
-
     @mock.patch('sysinv.common.etcd.promote_member')
     @mock.patch('sysinv.common.etcd.is_endpoint_healthy')
     @mock.patch('sysinv.common.etcd.get_members')
     def test_a_started_learner_is_promoted(
             self, mock_members, mock_healthy, mock_promote):
-        # Both controllers are present (a fully duplex system), so the
-        # floating learner is safe to promote.
-        self._create_two_controllers()
         mock_members.return_value = [
             self._member('fixed-0', '192.168.206.2', False),
             self._member('controller', '192.168.206.1', True)]
@@ -16393,82 +16362,10 @@ class EtcdLearnerPromotionTestCase(base.DbTestCase):
 
     @mock.patch('sysinv.common.etcd.promote_member')
     @mock.patch('sysinv.common.etcd.get_members')
-    def test_floating_learner_held_until_controller_1_joins(
-            self, mock_members, mock_promote):
-        # Right after the simplex-to-duplex conversion only controller-0
-        # exists. The floating member runs on controller-0 alongside the
-        # fixed voter and catches up at once, so it looks ready -- but
-        # promoting it would leave two voters on the one node that the next
-        # unlock reboots, wedging the cluster at 1-of-2 with no quorum. It
-        # must stay a learner until controller-1 is in the inventory.
-        dbutils.create_test_ihost(
-            personality=constants.CONTROLLER,
-            hostname='controller-0',
-            uuid=str(uuid.uuid4()),
-            mgmt_mac='00:11:22:33:44:05',
-            invprovision=constants.PROVISIONED)
-        mock_members.return_value = [
-            self._member('fixed-0', '192.168.206.2', False),
-            self._member('controller', '192.168.206.1', True)]
-
-        self.service._reconcile_etcd_learners()
-
-        mock_promote.assert_not_called()
-
-    @mock.patch('sysinv.common.etcd.promote_member')
-    @mock.patch('sysinv.common.etcd.get_members')
-    def test_floating_learner_held_while_controller_1_is_installing(
-            self, mock_members, mock_promote):
-        # The controller-1 record exists, but the host is still being
-        # installed: locked and unprovisioned. Promoting now would put two
-        # voters on controller-0 for the whole install.
-        dbutils.create_test_ihost(
-            personality=constants.CONTROLLER, hostname='controller-0',
-            uuid=str(uuid.uuid4()), mgmt_mac='00:11:22:33:44:05',
-            invprovision=constants.PROVISIONED)
-        dbutils.create_test_ihost(
-            personality=constants.CONTROLLER, hostname='controller-1',
-            uuid=str(uuid.uuid4()), mgmt_mac='00:11:22:33:44:15',
-            administrative=constants.ADMIN_LOCKED,
-            invprovision=constants.UNPROVISIONED)
-        mock_members.return_value = [
-            self._member('fixed-0', '192.168.206.2', False),
-            self._member('controller', '192.168.206.1', True)]
-
-        self.service._reconcile_etcd_learners()
-
-        mock_promote.assert_not_called()
-
-    @mock.patch('sysinv.common.etcd.promote_member')
-    @mock.patch('sysinv.common.etcd.get_members')
-    def test_floating_learner_promoted_once_controller_1_is_unlocked(
-            self, mock_members, mock_promote):
-        # Unlocked but not yet provisioned is enough: this is the window in
-        # which controller-1's own member is added.
-        dbutils.create_test_ihost(
-            personality=constants.CONTROLLER, hostname='controller-0',
-            uuid=str(uuid.uuid4()), mgmt_mac='00:11:22:33:44:05',
-            invprovision=constants.PROVISIONED)
-        dbutils.create_test_ihost(
-            personality=constants.CONTROLLER, hostname='controller-1',
-            uuid=str(uuid.uuid4()), mgmt_mac='00:11:22:33:44:15',
-            administrative=constants.ADMIN_UNLOCKED,
-            invprovision=constants.PROVISIONING)
-        mock_members.return_value = [
-            self._member('fixed-0', '192.168.206.2', False),
-            self._member('controller', '192.168.206.1', True)]
-
-        self.service._reconcile_etcd_learners()
-
-        mock_promote.assert_called_once_with('controller')
-
-    @mock.patch('sysinv.common.etcd.promote_member')
-    @mock.patch('sysinv.common.etcd.get_members')
     def test_a_learner_etcd_refuses_is_left_for_a_later_pass(
             self, mock_members, mock_promote):
         # etcd is the readiness check: it refuses to promote a learner that
         # has not caught up with the leader.
-        self._create_two_controllers()
         mock_members.return_value = [
             self._member('controller', '192.168.206.1', True)]
         mock_promote.side_effect = exception.SysinvException(
@@ -16500,7 +16397,6 @@ class EtcdLearnerPromotionTestCase(base.DbTestCase):
     def test_only_one_member_is_promoted_per_pass(
             self, mock_members, mock_promote):
         # Two learners, one promotion per pass.
-        self._create_two_controllers()
         mock_members.return_value = [
             self._member('fixed-1', '192.168.206.3', True),
             self._member('controller', '192.168.206.1', True)]
@@ -16513,7 +16409,6 @@ class EtcdLearnerPromotionTestCase(base.DbTestCase):
     @mock.patch('sysinv.common.etcd.get_members')
     def test_a_failed_promotion_does_not_propagate(
             self, mock_members, mock_promote):
-        self._create_two_controllers()
         mock_members.return_value = [
             self._member('controller', '192.168.206.1', True)]
         mock_promote.side_effect = exception.SysinvException("promote failed")
@@ -16529,7 +16424,6 @@ class EtcdLearnerPromotionTestCase(base.DbTestCase):
     def test_an_unstarted_member_is_not_promoted(
             self, mock_members, mock_healthy, mock_promote):
         # An unstarted member has no name, and promotion is by name.
-        self._create_two_controllers()
         mock_members.return_value = [{'ID': 1234,
                                       'name': '',
                                       'peerURLs':

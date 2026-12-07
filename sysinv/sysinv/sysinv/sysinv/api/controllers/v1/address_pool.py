@@ -864,49 +864,17 @@ class AddressPoolController(rest.RestController):
             constants.NETWORK_TYPE_PXEBOOT,
         ):
             if network_type in network_types:
-                if self._sx_to_dx_binding_applicable(commands):
+                system = pecan.request.dbapi.isystem_get_one()
+                if system.capabilities.get('simplex_to_duplex_migration') or \
+                        system.capabilities.get('simplex_to_duplex-direct_migration'):
                     self._aio_sx_to_dx_address_migration(addrpool, commands)
 
-    def _sx_to_dx_binding_applicable(self, commands):
-        # Decide whether a controller-0 unit address being added now should be
-        # bound to the interface that currently holds the floating address.
-        #
-        # The simplest case is a system that is already mid-conversion: the
-        # 'simplex_to_duplex_migration' capability is set, so bind.
-        if cutils.is_simplex_to_duplex_migration(pecan.request.dbapi):
-            return True
-
-        # AIO-SX to AIO-DX (migrate_sx_to_dx.yml) adds the unit addresses
-        # before "system modify -m duplex" sets the capability above, so bind
-        # them now or they are lost on the unlock reboot. Gate on simplex with
-        # initial config done and both c0+c1 addresses in the same modify.
-        if (utils.get_system_mode() == constants.SYSTEM_MODE_SIMPLEX and
-                cutils.is_initial_config_complete()):
-            c0_present = ('controller0_address' in commands['create'] or
-                          'controller0_address' in commands['update'])
-            c1_present = ('controller1_address' in commands['create'] or
-                          'controller1_address' in commands['update'])
-            if c0_present and c1_present:
-                return True
-        return False
-
     def _aio_sx_to_dx_address_migration(self, addrpool, commands):
-        # Bind the controller-0 unit address, created or updated, to the
-        # interface that holds the floating address, and release the
-        # floating address from it.
         create_cmd = commands['create'].get('controller0_address', None)
-        update_cmd = commands['update'].get('controller0_address', None)
-        if not create_cmd and not update_cmd:
+        if not create_cmd:
             return
         floating_address = pecan.request.dbapi.address_get_by_id(addrpool.floating_address_id)
-        if floating_address.interface_id is None:
-            # Already moved on an earlier modify, e.g. the playbook was
-            # rerun. Keep the controller-0 binding as it is.
-            return
-        if create_cmd:
-            create_cmd['interface_id'] = floating_address.interface_id
-        if update_cmd:
-            update_cmd['interface_id'] = floating_address.interface_id
+        create_cmd['interface_id'] = floating_address.interface_id
         commands['update'].setdefault('floating_address', {})['interface_id'] = None
 
     def _has_to_update_no_proxy_list(self, network_types):
