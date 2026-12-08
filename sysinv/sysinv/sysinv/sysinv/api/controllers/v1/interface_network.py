@@ -343,6 +343,19 @@ class InterfaceNetworkController(rest.RestController):
                 raise wsme.exc.ClientSideError(msg)
 
     def _check_network_type_and_host_type(self, ihost, network_type):
+        # Only controller-0 and controller-1 get OAM or an admin
+        # network address on multiplex: their floating addresses and
+        # services follow the Service Manager pair.
+        if (network_type in (constants.NETWORK_TYPE_OAM,
+                             constants.NETWORK_TYPE_ADMIN) and
+                ihost['personality'] == constants.CONTROLLER and
+                cutils.is_multiplex_system(pecan.request.dbapi) and
+                not cutils.is_sm_managed_controller(ihost)):
+            msg = _("The '%(net)s' network type is only supported on "
+                    "controller-0 and controller-1 on a multiplex system, "
+                    "not on %(host)s." % {'net': network_type,
+                                          'host': ihost['hostname']})
+            raise wsme.exc.ClientSideError(msg)
         if (network_type == constants.NETWORK_TYPE_OAM and
                 ihost['personality'] != constants.CONTROLLER):
             msg = _("The '%s' network type is only supported on controller nodes." %

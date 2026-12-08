@@ -15104,6 +15104,34 @@ class ManagerTestCaseInternal(base.BaseHostTestCase):
         mock_log.warn.assert_called_once()
 
     @mock.patch('os.system')
+    def test_generate_dnsmasq_hosts_file_controller_past_the_pair(
+            self, mock_os_system):
+        # controller-0 and controller-1 have static pxeboot addresses;
+        # controller-2 and a worker get theirs from the DHCP lease.
+        c0 = self._create_test_host(constants.CONTROLLER, unit=0)
+        self._create_test_host(constants.CONTROLLER, unit=1)
+        c2 = self._create_test_host(constants.CONTROLLER, unit=2)
+        w0 = self._create_test_host(constants.WORKER, unit=0)
+        leases = ["1797692120 %s 192.168.202.110 * 01:%s" % (c2.mgmt_mac, c2.mgmt_mac),
+                  "1797692120 %s 192.168.202.207 * 01:%s" % (w0.mgmt_mac, w0.mgmt_mac),
+                  "1797692120 %s 192.168.202.99 * 01:%s" % (c0.mgmt_mac, c0.mgmt_mac)]
+        real_exists = os.path.exists
+        with mock.patch.object(self.service, '_filter_stale_dnsmasq_leases',
+                               return_value=leases), \
+                mock.patch('os.path.exists',
+                           side_effect=lambda p: True if p.endswith('dnsmasq.leases')
+                           else real_exists(p)):
+            self.service._generate_dnsmasq_hosts_file()
+
+        with open('/tmp/dnsmasq.hosts') as f:
+            lines = f.read().splitlines()
+        self.assertIn("%s,pxeboot-%d,192.168.202.110,1d" % (c2.mgmt_mac, c2.id), lines)
+        self.assertIn("%s,pxeboot-%d,192.168.202.207,1d" % (w0.mgmt_mac, w0.id), lines)
+        # The static controller-0 entry is not repeated from its lease.
+        self.assertEqual(1, sum(1 for l in lines if l.startswith(c0.mgmt_mac)))
+        self.assertNotIn("192.168.202.99", "\n".join(lines))
+
+    @mock.patch('os.system')
     def test_generate_dnsmasq_hosts_file_concurrency(self, mock_os_system):
         lock = threading.Lock()
         running = 0
