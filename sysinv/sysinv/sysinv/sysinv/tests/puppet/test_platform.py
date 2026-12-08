@@ -791,3 +791,37 @@ class PlatformTestCaseDisableNohzFullIsolcpus(base.PuppetTestCaseMixin,
         self.operator.update_host_config(self.host)
         cpu_options = self._get_cpu_options()
         self.assertIn('nohz_full=disabled', cpu_options)
+
+
+class PlatformNtpMultiplexTestCase(dbbase.DbTestCase):
+    """NTP servers handed to each host on a multiplex system."""
+
+    MGMT = {'controller-0': '192.168.204.2', 'controller-1': '192.168.204.3'}
+
+    def _ntp_config(self, hostname, personality, unit_number):
+        from sysinv.puppet import platform as puppet_platform
+        plugin = puppet_platform.PlatformPuppet(mock.Mock())
+        plugin._operator.dbapi.intp_get_one.return_value = mock.Mock(
+            ntpservers='0.pool.ntp.org,1.pool.ntp.org')
+        plugin._get_address_by_name = (
+            lambda name, networktype: mock.Mock(address=self.MGMT[name]))
+        host = mock.Mock(hostname=hostname, personality=personality,
+                         unit_number=unit_number,
+                         clock_synchronization=constants.NTP)
+        return plugin._get_host_ntp_config(host)
+
+    def test_sm_pair_uses_the_external_servers(self):
+        for hostname, unit in (('controller-0', 0), ('controller-1', 1)):
+            config = self._ntp_config(hostname, constants.CONTROLLER, unit)
+            self.assertEqual(['0.pool.ntp.org', '1.pool.ntp.org'],
+                             config['platform::ntp::servers'])
+
+    def test_controller_past_the_pair_uses_the_pair(self):
+        config = self._ntp_config('controller-2', constants.CONTROLLER, 2)
+        self.assertEqual(['192.168.204.2', '192.168.204.3'],
+                         config['platform::ntp::servers'])
+
+    def test_worker_uses_the_pair(self):
+        config = self._ntp_config('compute-0', constants.WORKER, None)
+        self.assertEqual(['192.168.204.2', '192.168.204.3'],
+                         config['platform::ntp::servers'])

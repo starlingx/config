@@ -1105,10 +1105,9 @@ class PlatformFirewallPuppet(base.BasePuppet):
         if cutils.is_aio_simplex_system(self.dbapi):
             address_name = cutils.format_address_name(constants.CONTROLLER_HOSTNAME, net_type)
         else:
-            if host.hostname == constants.CONTROLLER_0_HOSTNAME:
-                address_name = cutils.format_address_name(constants.CONTROLLER_0_HOSTNAME, net_type)
-            elif host.hostname == constants.CONTROLLER_1_HOSTNAME:
-                address_name = cutils.format_address_name(constants.CONTROLLER_1_HOSTNAME, net_type)
+            # The host endpoint advertises this controller's own address on
+            # the network, and addresses are named <hostname>-<network>.
+            address_name = cutils.format_address_name(host.hostname, net_type)
 
         addresses = self.dbapi.address_get_by_name(address_name)
         address_texts = [str(address.address) for address in addresses]

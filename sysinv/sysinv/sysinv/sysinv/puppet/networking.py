@@ -218,6 +218,28 @@ class NetworkingPuppet(base.BasePuppet):
                 controller1_address = None
             configdata[family_name].update({'controller1_address': controller1_address})
 
+            # Unit address of every controller, keyed by unit number. The
+            # address pool carries dedicated fields for the Service Manager
+            # pair only, so this map is how a multiplex system reaches
+            # controller-2 and up. Keys are strings: consumers index it with
+            # the unit number parsed out of the hostname.
+            controller_unit_addresses = {}
+            for controller in self.dbapi.ihost_get_by_personality(
+                    constants.CONTROLLER):
+                unit = utils.get_controller_unit_number(controller)
+                unit_hostname = controller.hostname
+                if unit is None:
+                    continue
+                try:
+                    controller_unit_addresses[str(unit)] = \
+                        self._get_address_by_name_and_family(
+                            unit_hostname, address_pool.family,
+                            networktype).address
+                except exception.AddressNotFoundByNameAndFamily:
+                    continue
+            configdata[family_name].update(
+                {'controller_unit_addresses': controller_unit_addresses})
+
             if utils.is_debian_bullseye():
                 configdata[family_name].update({'controller_address_url':
                                                 self._format_url_address(controller_address)})
@@ -263,6 +285,8 @@ class NetworkingPuppet(base.BasePuppet):
                 configdata[family]['controller0_address']
             config[f'platform::network::{networktype}::{family}::params::controller1_address'] = \
                 configdata[family]['controller1_address']
+            config[f'platform::network::{networktype}::{family}::params::controller_unit_addresses'] = \
+                configdata[family]['controller_unit_addresses']
 
         if network.primary_pool_family \
                 and (network.primary_pool_family).lower() in configdata.keys():
@@ -289,6 +313,8 @@ class NetworkingPuppet(base.BasePuppet):
                 configdata[family]['controller0_address']
             config[f'platform::network::{networktype}::params::controller1_address'] = \
                 configdata[family]['controller1_address']
+            config[f'platform::network::{networktype}::params::controller_unit_addresses'] = \
+                configdata[family]['controller_unit_addresses']
         else:
             LOG.error(f"Network {network.name}, type {network.type} does not have a valid"
                       f" primary pool address family: {network.primary_pool_family}.")

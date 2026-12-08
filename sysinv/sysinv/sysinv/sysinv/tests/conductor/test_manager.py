@@ -18497,3 +18497,80 @@ class EtcdMultiplexStaleMemberTestCase(base.DbTestCase):
         mock_remove.assert_called_once_with(
             'fixed-2', peer_url='https://192.168.206.4:2380')
         mock_add.assert_not_called()
+
+
+class KubeApiserverLoadBalancerTestCase(base.DbTestCase):
+    """A controller added to a multiplex system becomes a kube-apiserver
+    backend: HAProxy is reconfigured on the enabled Service Manager pair."""
+
+    def setUp(self):
+        super(KubeApiserverLoadBalancerTestCase, self).setUp()
+        self.service = manager.ConductorManager('test-host', 'test-topic')
+        self.service.dbapi = self.dbapi
+        self.context = context.get_admin_context()
+        self.hosts = {}
+        for unit, admin, oper in (
+                (0, constants.ADMIN_UNLOCKED, constants.OPERATIONAL_ENABLED),
+                (1, constants.ADMIN_LOCKED, constants.OPERATIONAL_DISABLED),
+                (2, constants.ADMIN_UNLOCKED, constants.OPERATIONAL_ENABLED)):
+            self.hosts[unit] = dbutils.create_test_ihost(
+                personality=constants.CONTROLLER,
+                hostname='controller-%d' % unit,
+                uuid=str(uuid.uuid4()),
+                mgmt_mac='00:11:22:33:44:7%d' % unit,
+                administrative=admin, operational=oper,
+                invprovision=constants.PROVISIONED)
+        for name in ('_config_update_hosts', '_config_apply_runtime_manifest'):
+            p = mock.patch.object(self.service, name)
+            setattr(self, name.strip('_'), p.start())
+            self.addCleanup(p.stop)
+
+    def test_only_the_enabled_sm_controllers_are_reconfigured(self):
+        self.service._update_kube_apiserver_load_balancer(self.context)
+
+        config_dict = self.config_apply_runtime_manifest.call_args[0][2]
+        self.assertEqual([self.hosts[0].uuid], config_dict['host_uuids'])
+        self.assertEqual(['platform::haproxy::runtime'],
+                         config_dict['classes'])
+
+    def test_nothing_is_applied_without_an_enabled_sm_controller(self):
+        self.dbapi.ihost_update(self.hosts[0].uuid, {
+            'administrative': constants.ADMIN_LOCKED,
+            'operational': constants.OPERATIONAL_DISABLED})
+
+        self.service._update_kube_apiserver_load_balancer(self.context)
+
+        self.config_apply_runtime_manifest.assert_not_called()
+
+    def _configure(self, invprovision, system_mode):
+        host = dbutils.create_test_ihost(
+            personality=constants.CONTROLLER, hostname='controller-3',
+            uuid=str(uuid.uuid4()), mgmt_mac='00:11:22:33:44:73',
+            invprovision=invprovision)
+        with mock.patch.object(self.service, '_ceph_mon_create'), \
+                mock.patch.object(self.service, 'host_load_matches_sw_version',
+                                  return_value=False), \
+                mock.patch.object(self.service, '_allocate_addresses_for_host'), \
+                mock.patch.object(self.service, '_update_pxe_config'), \
+                mock.patch.object(self.service,
+                                  '_update_kube_apiserver_load_balancer') as lb, \
+                mock.patch.object(cutils, 'is_multiplex_system',
+                                  return_value=system_mode ==
+                                  constants.SYSTEM_MODE_MULTIPLEX):
+            self.service._configure_controller_host(self.context, host)
+        return lb
+
+    def test_a_new_multiplex_controller_updates_the_backends(self):
+        lb = self._configure(constants.UNPROVISIONED,
+                             constants.SYSTEM_MODE_MULTIPLEX)
+        lb.assert_called_once_with(self.context)
+
+    def test_a_provisioned_controller_does_not(self):
+        lb = self._configure(constants.PROVISIONED,
+                             constants.SYSTEM_MODE_MULTIPLEX)
+        lb.assert_not_called()
+
+    def test_duplex_is_unchanged(self):
+        lb = self._configure(constants.UNPROVISIONED,
+                             constants.SYSTEM_MODE_DUPLEX)
+        lb.assert_not_called()

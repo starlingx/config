@@ -95,9 +95,10 @@ class ZmqRpcServer(object):
                 with contextlib.suppress(Exception):
                     self.server.close()
             try:
-                if self.host in [constants.CONTROLLER_FQDN,
-                                 constants.CONTROLLER_0_FQDN,
-                                 constants.CONTROLLER_1_FQDN]:
+                # Resolve the FQDN of every controller, not only the Service
+                # Manager pair, so each agent can bind its RPC listener.
+                if (self.host == constants.CONTROLLER_FQDN or
+                        self.host.endswith('.' + constants.INTERNAL_DOMAIN)):
                     v4_results = dns.resolver.resolve(self.host, 'A',
                                                       raise_on_no_answer=False)
                     v6_results = dns.resolver.resolve(self.host, 'AAAA',
@@ -177,10 +178,10 @@ class ZmqRpcClient(object):
             host = dbapi.ihost_get(host_uuid)
             if (utils.is_fqdn_ready_to_use()
                     and host.personality == constants.CONTROLLER):
-                if host.hostname == constants.CONTROLLER_0_HOSTNAME:
-                    host_fqdn = constants.CONTROLLER_0_FQDN
-                elif host.hostname == constants.CONTROLLER_1_HOSTNAME:
-                    host_fqdn = constants.CONTROLLER_1_FQDN
+                # Every controller, not only the Service Manager pair, is
+                # addressed by its <hostname>.<internal domain> FQDN.
+                host_fqdn = '%s.%s' % (host.hostname,
+                                       constants.INTERNAL_DOMAIN)
                 endpoint = get_tcp_endpoint(host_fqdn, self.port)
             else:
                 address = utils.get_primary_address_by_name(dbapi,
@@ -244,10 +245,12 @@ class ZmqRpcClient(object):
                     host.personality, host.subfunctions))
             if (utils.is_initial_config_complete() and utils.is_fqdn_ready_to_use()
                     and host.personality == constants.CONTROLLER):
-                if host.hostname == constants.CONTROLLER_0_HOSTNAME:
-                    host_fqdn = constants.CONTROLLER_0_FQDN
-                elif host.hostname == constants.CONTROLLER_1_HOSTNAME:
-                    host_fqdn = constants.CONTROLLER_1_FQDN
+                # Same derivation as the targeted-cast path above: matching
+                # only the Service Manager pair left host_fqdn unbound for
+                # controller-2 and beyond, so the host was never added to the
+                # fanout list and received no runtime manifests.
+                host_fqdn = '%s.%s' % (host.hostname,
+                                       constants.INTERNAL_DOMAIN)
                 endpoint = get_tcp_endpoint(host_fqdn, self.port)
             else:
                 address = utils.get_primary_address_by_name(

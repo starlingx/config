@@ -238,6 +238,34 @@ class PlatformPuppet(base.BasePuppet):
              constants.NETWORK_TYPE_CLUSTER_HOST),
         ]
 
+        # Every controller past the Service Manager pair, on both the
+        # management and cluster-host networks. The list above names only
+        # controller-0 and controller-1, so on a multiplex system a peer's
+        # /etc/hosts had no entry for controller-2 and beyond -- in
+        # particular no controller-N-cluster-host, which is the name
+        # etcd_duplex_migration.py scans for when collecting the addresses
+        # that must appear in the etcd certificate SANs. A reissue run from
+        # controller-0 therefore could not discover controller-2 and left
+        # its unit address out of the certificate.
+        #
+        # Entries for the pair are already present above; dict.update() below
+        # makes a repeat harmless, and a controller with no address yet is
+        # skipped by the AddressNotFoundByName handler.
+        for controller in self.dbapi.ihost_get_by_personality(
+                constants.CONTROLLER):
+            mgmt_entry = (controller.hostname,
+                          controller.hostname,
+                          constants.NETWORK_TYPE_MGMT)
+            cluster_entry = (controller.hostname + HOSTNAME_CLUSTER_HOST_SUFFIX,
+                             controller.hostname,
+                             constants.NETWORK_TYPE_CLUSTER_HOST)
+            # controller-0 and controller-1 are already added above; only
+            # append entries that are not already present.
+            if mgmt_entry not in hostnames:
+                hostnames.append(mgmt_entry)
+            if cluster_entry not in hostnames:
+                hostnames.append(cluster_entry)
+
         hosts = {}
         for hostname, name, networktype in hostnames:
             try:
@@ -565,10 +593,15 @@ class PlatformPuppet(base.BasePuppet):
 
         if host.personality == constants.CONTROLLER:
 
+            # Only the Service Manager pair is mated, and the mate is the
+            # other member of that pair. A controller outside the pair has
+            # none, so the value is left unset.
             if host.hostname == constants.CONTROLLER_0_HOSTNAME:
                 mate_hostname = constants.CONTROLLER_1_HOSTNAME
-            else:
+            elif host.hostname == constants.CONTROLLER_1_HOSTNAME:
                 mate_hostname = constants.CONTROLLER_0_HOSTNAME
+            else:
+                mate_hostname = None
 
             config.update({
                 'platform::params::controller_fqdn':
@@ -616,7 +649,11 @@ class PlatformPuppet(base.BasePuppet):
 
     def _get_host_ntp_config(self, host):
         ntp = self.dbapi.intp_get_one()
-        if host.personality == constants.CONTROLLER:
+        # Only the Service Manager pair uses the external servers. A
+        # controller past the pair has no OAM address and so no route to
+        # them; like a worker, it takes time from the pair over mgmt.
+        if (host.personality == constants.CONTROLLER and
+                utils.is_sm_managed_controller(host)):
             servers = ntp.ntpservers.split(',') if ntp.ntpservers else []
         else:
             controller0_address = self._get_address_by_name(
