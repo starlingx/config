@@ -3037,9 +3037,8 @@ class HostController(rest.RestController):
                 raise wsme.exc.ClientSideError(_(err_ic))
             if len(hostname) > 255:
                 raise wsme.exc.ClientSideError(_(err_tl))
-            non_worker_hosts = ([constants.CONTROLLER_0_HOSTNAME,
-                                  constants.CONTROLLER_1_HOSTNAME])
-            if (hostname and (hostname in non_worker_hosts) or
+            if (hostname and cutils.is_valid_controller_hostname(
+                    pecan.request.dbapi, hostname) or
                     hostname.startswith(constants.STORAGE_HOSTNAME)):
 
                 raise wsme.exc.ClientSideError(
@@ -3048,12 +3047,11 @@ class HostController(rest.RestController):
                         (hostname, personality)))
         else:
             if personality and personality == constants.CONTROLLER:
-                valid_hostnames = [constants.CONTROLLER_0_HOSTNAME,
-                                   constants.CONTROLLER_1_HOSTNAME]
-                if hostname not in valid_hostnames:
+                if not cutils.is_valid_controller_hostname(
+                        pecan.request.dbapi, hostname):
                     raise wsme.exc.ClientSideError(
                         _("Host with personality=%s can only have a hostname "
-                          "from %s" % (personality, valid_hostnames)))
+                          "controller-<number>" % personality))
             elif personality and personality == constants.STORAGE:
                 if not self._valid_storage_hostname(hostname):
                     raise wsme.exc.ClientSideError(
@@ -3077,9 +3075,8 @@ class HostController(rest.RestController):
                 _("Host %s of personality %s, must be provisioned with a hostname."
                   % (patched_ihost.get('uuid'), patched_ihost.get('personality'))))
 
-        non_worker_hosts = ([constants.CONTROLLER_0_HOSTNAME,
-                              constants.CONTROLLER_1_HOSTNAME])
-        if (hostname in non_worker_hosts or
+        if (cutils.is_valid_controller_hostname(pecan.request.dbapi,
+                                                hostname) or
            hostname.startswith(constants.STORAGE_HOSTNAME)):
             raise wsme.exc.ClientSideError(
                 _("Hostname %s is not allowed for personality 'worker'. "
@@ -3094,38 +3091,65 @@ class HostController(rest.RestController):
         patched_ihost['subfunctions'] = patched_ihost['personality']
 
         if patched_ihost['personality'] == constants.CONTROLLER:
-            controller_0_exists = False
-            controller_1_exists = False
             current_ihosts = \
                 pecan.request.dbapi.ihost_get_by_personality(constants.CONTROLLER)
-            for h in current_ihosts:
-                if h['hostname'] == constants.CONTROLLER_0_HOSTNAME:
-                    controller_0_exists = True
-                elif h['hostname'] == constants.CONTROLLER_1_HOSTNAME:
-                        controller_1_exists = True
-            if controller_0_exists and controller_1_exists:
-                raise wsme.exc.ClientSideError(
-                    _("Two controller nodes have already been configured. "
-                      "This host can not be configured as a controller."))
+            existing_hostnames = [h['hostname'] for h in current_ihosts]
 
-            # Look up the IP address to use for this controller and set
-            # the hostname.
-            if controller_0_exists:
-                hostname = constants.CONTROLLER_1_HOSTNAME
-                if hostupdate:
-                    hostupdate.ihost_val_update({'hostname': hostname})
-                else:
-                    patched_ihost['hostname'] = hostname
-            elif controller_1_exists:
-                hostname = constants.CONTROLLER_0_HOSTNAME
+            if cutils.is_multiplex_system(pecan.request.dbapi):
+                # On multiplex, assign the lowest free controller unit
+                # number so hostnames stay dense as controllers come and go.
+                unit = 0
+                while ('%s-%d' % (constants.CONTROLLER_HOSTNAME, unit) in
+                       existing_hostnames):
+                    unit += 1
+                hostname = '%s-%d' % (constants.CONTROLLER_HOSTNAME, unit)
+                # Only a name the user supplied is checked. On the patch path
+                # ihost_patch carries the stored name too, which says nothing
+                # about what was asked for.
+                requested = None
+                if hostupdate is None:
+                    requested = patched_ihost.get('hostname')
+                elif 'hostname' in hostupdate.delta:
+                    requested = hostupdate.ihost_patch.get('hostname')
+                if requested and requested != hostname:
+                    raise wsme.exc.ClientSideError(
+                        _("A new controller takes the lowest free unit "
+                          "number: it must be named %(free)s, not "
+                          "%(requested)s. Replace controllers in "
+                          "ascending order." % {'free': hostname,
+                                                'requested': requested}))
                 if hostupdate:
                     hostupdate.ihost_val_update({'hostname': hostname})
                 else:
                     patched_ihost['hostname'] = hostname
             else:
-                raise wsme.exc.ClientSideError(
-                    _("Attempting to provision a controller when none "
-                      "exists. This is impossible."))
+                controller_0_exists = \
+                    constants.CONTROLLER_0_HOSTNAME in existing_hostnames
+                controller_1_exists = \
+                    constants.CONTROLLER_1_HOSTNAME in existing_hostnames
+                if controller_0_exists and controller_1_exists:
+                    raise wsme.exc.ClientSideError(
+                        _("Two controller nodes have already been configured. "
+                          "This host can not be configured as a controller."))
+
+                # Look up the IP address to use for this controller and set
+                # the hostname.
+                if controller_0_exists:
+                    hostname = constants.CONTROLLER_1_HOSTNAME
+                    if hostupdate:
+                        hostupdate.ihost_val_update({'hostname': hostname})
+                    else:
+                        patched_ihost['hostname'] = hostname
+                elif controller_1_exists:
+                    hostname = constants.CONTROLLER_0_HOSTNAME
+                    if hostupdate:
+                        hostupdate.ihost_val_update({'hostname': hostname})
+                    else:
+                        patched_ihost['hostname'] = hostname
+                else:
+                    raise wsme.exc.ClientSideError(
+                        _("Attempting to provision a controller when none "
+                          "exists. This is impossible."))
 
             # Subfunctions can be set directly via the config file
             subfunctions = ','.join(tsc.subfunctions)
@@ -5242,7 +5266,8 @@ class HostController(rest.RestController):
             return
 
         if personality == constants.WORKER and \
-                cutils.is_aio_duplex_system(pecan.request.dbapi):
+                (cutils.is_aio_duplex_system(pecan.request.dbapi) or
+                 cutils.is_multiplex_system(pecan.request.dbapi)):
             return
 
         if personality == constants.EDGEWORKER:
@@ -6209,9 +6234,32 @@ class HostController(rest.RestController):
             raise wsme.exc.ClientSideError(_(
                 "Swact action not allowed for a simplex system."))
 
+        # Swact moves the floating services between the two Service Manager
+        # managed controllers. Controllers outside that pair run no SM
+        # services, so they are neither a source nor a target.
+        if (hostupdate.ihost_orig['hostname'] not in
+                constants.CONTROLLER_SM_PAIR_HOSTNAMES):
+            raise wsme.exc.ClientSideError(_(
+                "Swact action not allowed for %s. Only the Service Manager "
+                "managed controllers (%s) host swactable services." %
+                (hostupdate.ihost_orig['hostname'],
+                 ', '.join(constants.CONTROLLER_SM_PAIR_HOSTNAMES))))
+
         # check target controller
-        ihost_ctrs = pecan.request.dbapi.ihost_get_by_personality(
-            personality=constants.CONTROLLER)
+        #
+        # The only swact target is the other member of the Service Manager
+        # pair. Controllers outside the pair host no swactable services, so
+        # their state must not gate a swact: without this filter a locked or
+        # degraded controller-2 would block every swact between controller-0
+        # and controller-1, which is when swact matters most. Off multiplex
+        # the pair is the full set of controllers, so this selects the same
+        # hosts as before.
+        ihost_ctrs = [
+            ihost_ctr for ihost_ctr in
+            pecan.request.dbapi.ihost_get_by_personality(
+                personality=constants.CONTROLLER)
+            if ihost_ctr.hostname in constants.CONTROLLER_SM_PAIR_HOSTNAMES
+        ]
 
         for ihost_ctr in ihost_ctrs:
             if ihost_ctr.hostname != hostupdate.ihost_orig['hostname']:

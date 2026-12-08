@@ -1716,6 +1716,23 @@ def get_local_controller_hostname():
     return local_hostname
 
 
+def get_controller_unit_from_hostname(hostname):
+    """Return N for a controller-N hostname, else None.
+
+    The only place a controller hostname is parsed. There is no list of
+    names and no upper bound: any controller-<number> is a controller.
+    """
+    prefix = '%s-' % constants.CONTROLLER_HOSTNAME
+    if hostname and hostname.startswith(prefix):
+        suffix = hostname[len(prefix):]
+        # Only the canonical spelling: ASCII digits and no leading zero, so
+        # controller-02 or controller-\u0662 cannot alias controller-2.
+        if suffix.isascii() and suffix.isdecimal() and \
+                str(int(suffix)) == suffix:
+            return int(suffix)
+    return None
+
+
 def get_mate_controller_hostname(hostname=None):
     if not hostname:
         try:
@@ -1733,6 +1750,23 @@ def get_mate_controller_hostname(hostname=None):
             "Unknown local hostname: %s)" % hostname))
 
     return mate_hostname
+
+
+def get_controller_unit_number(host):
+    """Return a controller's unit number, or None.
+
+    Prefers the authoritative inventory field (i_host.unit_number, assigned
+    when a controller is configured) and falls back to the hostname suffix
+    for hosts configured before the column existed.
+
+    :param host: host object
+    :returns: the unit number as an int, or None when it cannot be derived
+    """
+    unit = getattr(host, 'unit_number', None)
+    if unit is not None:
+        return unit
+
+    return get_controller_unit_from_hostname(host.hostname)
 
 
 def format_address_name(hostname, network_type):
@@ -2939,6 +2973,41 @@ def is_simplex_to_duplex_migration(dbapi):
     system = dbapi.isystem_get_one()
     return bool(system.capabilities.get('simplex_to_duplex_migration') or
                 system.capabilities.get('simplex_to_duplex-direct_migration'))
+
+
+def is_duplex_system(dbapi):
+    """Return True when the system has two controllers.
+
+    Mode-only counterpart to is_aio_duplex_system(). A duplex system can be
+    AIO or standard, and callers that care about the controller count must
+    not depend on the system type.
+    """
+    system = dbapi.isystem_get_one()
+    return system.system_mode in (constants.SYSTEM_MODE_DUPLEX,
+                                  constants.SYSTEM_MODE_DUPLEX_DIRECT)
+
+
+def is_multiplex_system(dbapi):
+    """Return True when the system has three or more controllers.
+
+    Multiplex supports AIO, AIO with workers, and standard system types, so
+    there is no is_aio_multiplex_system() equivalent -- the system type does
+    not affect monitor placement, OSD assignment, replication or CRUSH
+    topology.
+    """
+    system = dbapi.isystem_get_one()
+    return system.system_mode == constants.SYSTEM_MODE_MULTIPLEX
+
+
+def is_valid_controller_hostname(dbapi, hostname):
+    """Return True if the system accepts this controller hostname.
+
+    Multiplex accepts controller-<number> for any number; every other mode
+    is limited to the Service Manager pair.
+    """
+    if is_multiplex_system(dbapi):
+        return get_controller_unit_from_hostname(hostname) is not None
+    return hostname in constants.CONTROLLER_SM_PAIR_HOSTNAMES
 
 
 def is_aio_duplex_system(dbapi):

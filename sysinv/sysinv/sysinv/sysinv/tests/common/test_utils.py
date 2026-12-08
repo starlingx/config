@@ -884,3 +884,47 @@ class TestReadKeyValueConfig(base.TestCase):
         self.assertEqual(
             {'A': 'x', 'B': 'x', 'C': '"x"', 'D': '"a\'', 'E': '"', 'F': ''},
             result)
+
+
+class ControllerHostnameTestCase(base.TestCase):
+    """controller-<number> naming: no list and no upper bound."""
+
+    def test_unit_from_hostname(self):
+        self.assertEqual(0, utils.get_controller_unit_from_hostname(
+            'controller-0'))
+        self.assertEqual(12, utils.get_controller_unit_from_hostname(
+            'controller-12'))
+        for name in ('controller', 'controller-', 'controller-x',
+                     'compute-0', 'controller-1a', '', None):
+            self.assertIsNone(utils.get_controller_unit_from_hostname(name))
+
+    def test_unit_from_hostname_only_accepts_the_canonical_spelling(self):
+        # controller-02 must not alias controller-2, and non-ASCII digits
+        # are not numbers.
+        for name in ('controller-02', 'controller-007', 'controller-00',
+                     'controller-\u0662', 'controller-\u00b2',
+                     'controller--1', 'controller- 2'):
+            self.assertIsNone(utils.get_controller_unit_from_hostname(name),
+                              name)
+        self.assertEqual(10, utils.get_controller_unit_from_hostname(
+            'controller-10'))
+
+    def test_valid_hostname_on_multiplex_has_no_upper_bound(self):
+        dbapi = mock.Mock()
+        with mock.patch.object(utils, 'is_multiplex_system',
+                               return_value=True):
+            self.assertTrue(utils.is_valid_controller_hostname(
+                dbapi, 'controller-9'))
+            self.assertTrue(utils.is_valid_controller_hostname(
+                dbapi, 'controller-40'))
+            self.assertFalse(utils.is_valid_controller_hostname(
+                dbapi, 'controllerX'))
+
+    def test_valid_hostname_off_multiplex_is_the_sm_pair(self):
+        dbapi = mock.Mock()
+        with mock.patch.object(utils, 'is_multiplex_system',
+                               return_value=False):
+            self.assertTrue(utils.is_valid_controller_hostname(
+                dbapi, 'controller-1'))
+            self.assertFalse(utils.is_valid_controller_hostname(
+                dbapi, 'controller-2'))
