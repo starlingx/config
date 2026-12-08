@@ -308,6 +308,17 @@ APP_LVM_RESTORE_APISERVER_WAIT_TRIES = 30
 APP_LVM_RESTORE_APISERVER_WAIT_SLEEP = 5
 APP_LVM_RESTORE_APISERVER_WAIT_TIMEOUT = 5
 
+# Audit limit for the upgrading-networking kube upgrade state, used by
+# _audit_kube_upgrade_states. The per node value must stay greater than or
+# equal to SECONDS_PER_NODE_ROLLOUT in _upgrade_k8s_networking, so the audit
+# never fails the step while the worker is still inside its rollout timeout.
+KUBE_UPGRADE_AUDIT_NETWORKING_SECONDS_PER_NODE = 45
+KUBE_UPGRADE_AUDIT_NETWORKING_MIN_ROLLOUT = 120
+# calico manifest rollout + calico-node rollout restart (serial)
+KUBE_UPGRADE_AUDIT_NETWORKING_SERIAL_ROLLOUTS = 2
+# image download, manifests, per-host multus cleanup, operator wait
+KUBE_UPGRADE_AUDIT_NETWORKING_MARGIN = 1200
+
 # Keystone users whose passwords change are monitored by keystone listener, and
 # the puppet classes to update the service after the passwords change.
 # TODO(yuxing): there are still several keystone users are not covered by this
@@ -24361,6 +24372,31 @@ class ConductorManager(service.PeriodicService):
             LOG.info('Successfully updated %s feature-gates service param.' % section)
             return 0
 
+    def _kube_upgrade_state_timeout(self, state):
+        """Seconds a kube upgrade state may stay unchanged before the audit
+        treats it as stuck.
+
+        Two audit intervals by default. The networking state is extended on
+        large systems because its serial calico-node rollouts scale with the
+        number of hosts.
+        """
+        timeout = CONF.conductor_periodic_task_intervals.kube_upgrade_states * 2
+        if state == kubernetes.KUBE_UPGRADING_NETWORKING:
+            try:
+                num_hosts = len(self.dbapi.ihost_get_list())
+            except Exception as e:
+                LOG.warning("Unable to get host count for kube upgrade "
+                            "audit: %s" % e)
+                return timeout
+            rollout_timeout = max(
+                KUBE_UPGRADE_AUDIT_NETWORKING_MIN_ROLLOUT,
+                num_hosts * KUBE_UPGRADE_AUDIT_NETWORKING_SECONDS_PER_NODE)
+            timeout = max(timeout,
+                          KUBE_UPGRADE_AUDIT_NETWORKING_SERIAL_ROLLOUTS *
+                          rollout_timeout +
+                          KUBE_UPGRADE_AUDIT_NETWORKING_MARGIN)
+        return timeout
+
     @periodic_task.periodic_task(spacing=CONF.conductor_periodic_task_intervals.kube_upgrade_states)
     def _audit_kube_upgrade_states(self, context):
         # A Kubernetes upgrade state can be stuck in upgrading-* state.
@@ -24381,7 +24417,7 @@ class ConductorManager(service.PeriodicService):
                 kube_upgrade_time_stamp = getattr(kube_upgrade, 'updated_at')
                 if timeutils.is_older_than(
                     kube_upgrade_time_stamp,
-                    CONF.conductor_periodic_task_intervals.kube_upgrade_states * 2
+                    self._kube_upgrade_state_timeout(current_state)
                 ):
                     self.dbapi.kube_upgrade_update(kube_upgrade.uuid,
                                         {'state': kube_upgrade_state_map[current_state]})
