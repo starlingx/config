@@ -476,6 +476,11 @@ def _get_mate_ctrl_lvg(lvg):
             _("Internal Error: VG %(vg)s exists on a host with "
               "%(pers)s personality." % {'vg': lvg['lvm_vg_name'],
                                          'pers': ihost.personality}))
+    if ihost.hostname not in constants.CONTROLLER_SM_PAIR_HOSTNAMES:
+        # Controllers beyond the Service Manager pair have no mate, so there
+        # is no peer volume group to compare against.
+        return None
+
     mate_hostname = cutils.get_mate_controller_hostname(ihost['hostname'])
     try:
         mate_ctrl = pecan.request.dbapi.ihost_get_by_hostname(mate_hostname)

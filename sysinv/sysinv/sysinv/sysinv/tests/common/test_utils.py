@@ -886,6 +886,55 @@ class TestReadKeyValueConfig(base.TestCase):
             result)
 
 
+class _FakeHost(object):
+    """Minimal host stub for unit-number helpers (attribute access)."""
+    def __init__(self, hostname=None, personality=None, unit_number=None):
+        self.hostname = hostname
+        self.personality = personality
+        if unit_number is not None:
+            self.unit_number = unit_number
+
+
+class TestControllerUnitNumber(base.TestCase):
+    """get_controller_unit_number / is_sm_managed_controller."""
+
+    def test_unit_number_column_is_authoritative(self):
+        # The inventory column wins even when the hostname suffix differs.
+        host = _FakeHost(hostname='controller-9', unit_number=2)
+        self.assertEqual(2, utils.get_controller_unit_number(host))
+
+    def test_falls_back_to_hostname_when_column_absent(self):
+        # No unit_number attribute: derive from the controller-N hostname.
+        host = _FakeHost(hostname='controller-3')
+        self.assertEqual(3, utils.get_controller_unit_number(host))
+
+    def test_zero_unit_number_from_column(self):
+        host = _FakeHost(hostname='controller-5', unit_number=0)
+        self.assertEqual(0, utils.get_controller_unit_number(host))
+
+    def test_non_controller_hostname_returns_none(self):
+        host = _FakeHost(hostname='worker-0')
+        self.assertIsNone(utils.get_controller_unit_number(host))
+
+    def test_sm_managed_true_for_pair(self):
+        for unit in (0, 1):
+            host = _FakeHost(hostname='controller-%d' % unit,
+                             personality=constants.CONTROLLER,
+                             unit_number=unit)
+            self.assertTrue(utils.is_sm_managed_controller(host))
+
+    def test_sm_managed_false_for_extended_controller(self):
+        host = _FakeHost(hostname='controller-2',
+                         personality=constants.CONTROLLER,
+                         unit_number=2)
+        self.assertFalse(utils.is_sm_managed_controller(host))
+
+    def test_sm_managed_false_for_non_controller(self):
+        host = _FakeHost(hostname='worker-0',
+                         personality=constants.WORKER)
+        self.assertFalse(utils.is_sm_managed_controller(host))
+
+
 class ControllerHostnameTestCase(base.TestCase):
     """controller-<number> naming: no list and no upper bound."""
 

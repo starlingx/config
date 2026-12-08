@@ -20,6 +20,7 @@ TS_AIO = "All-in-one"
 SYSTEM_MODE_DUPLEX = "duplex"
 SYSTEM_MODE_DUPLEX_DIRECT = "duplex-direct"
 SYSTEM_MODE_SIMPLEX = "simplex"
+SYSTEM_MODE_MULTIPLEX = "multiplex"
 
 # controller names, copy from sysinv.constants,
 # refer to sysinv.constants when possible currently

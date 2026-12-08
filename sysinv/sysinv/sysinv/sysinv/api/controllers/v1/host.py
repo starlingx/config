@@ -409,6 +409,9 @@ class Host(base.APIBase):
     personality = wtypes.text
     "Represent the personality of the ihost"
 
+    unit_number = wtypes.IntegerType()
+    "Represent the controller unit number of the ihost"
+
     subfunctions = wtypes.text
     "Represent the subfunctions of the ihost"
 
@@ -629,7 +632,8 @@ class Host(base.APIBase):
                           'reboot_needed', 'inv_state', 'clock_synchronization',
                           'max_cpu_mhz_configured', 'min_cpu_mhz_allowed',
                           'max_cpu_mhz_allowed', 'cstates_available',
-                          'apparmor', 'nvme_host_id', 'nvme_host_nqn', 'sw_version']
+                          'apparmor', 'nvme_host_id', 'nvme_host_nqn', 'sw_version',
+                          'unit_number']
 
         fields = minimum_fields if not expand else None
         uhost = Host.from_rpc_object(rpc_ihost, fields)
@@ -1643,6 +1647,11 @@ class HostController(rest.RestController):
         # configure and return
         if ihost_dict['personality'] == constants.CONTROLLER:
             if self._no_controllers_exist():
+                # The first controller is created here and never reaches
+                # _controller_storage_node_setup(), so record its unit
+                # number now.
+                ihost_dict['unit_number'] = \
+                    cutils.get_controller_unit_from_hostname(ihost_dict.get('hostname'))
                 pecan.request.rpcapi.create_controller_filesystems(
                     pecan.request.context, ihost_dict['rootfs_device'])
                 controller_ihost = pecan.request.rpcapi.create_ihost(
@@ -1687,6 +1696,11 @@ class HostController(rest.RestController):
                 if (key in ihost_dict and ihost_dict[key] and
                         (ihost_obj[key] != ihost_dict[key])):
                     ihost_obj[key] = ihost_dict[key]
+            # The loop above skips falsy values, which would drop unit
+            # number 0 (controller-0).
+            if (ihost_dict.get('unit_number') is not None and
+                    ihost_obj['unit_number'] is None):
+                ihost_obj['unit_number'] = ihost_dict['unit_number']
             ihost_obj = pecan.request.rpcapi.update_ihost(pecan.request.context,
                                                           ihost_obj)
         else:
@@ -2978,8 +2992,8 @@ class HostController(rest.RestController):
     def _no_controllers_exist():
         current_ihosts = pecan.request.dbapi.ihost_get_list()
         hostnames = [h['hostname'] for h in current_ihosts]
-        return constants.CONTROLLER_0_HOSTNAME not in hostnames and \
-               constants.CONTROLLER_1_HOSTNAME not in hostnames
+        return all(name not in hostnames
+                   for name in constants.CONTROLLER_SM_PAIR_HOSTNAMES)
 
     @staticmethod
     def _validate_delta(delta):
@@ -3118,10 +3132,16 @@ class HostController(rest.RestController):
                           "%(requested)s. Replace controllers in "
                           "ascending order." % {'free': hostname,
                                                 'requested': requested}))
+                # The unit number follows the assigned hostname and is
+                # recorded in inventory so it is authoritative rather than
+                # re-derived. controller-N -> N.
+                unit_number = cutils.get_controller_unit_from_hostname(hostname)
                 if hostupdate:
-                    hostupdate.ihost_val_update({'hostname': hostname})
+                    hostupdate.ihost_val_update({'hostname': hostname,
+                                                 'unit_number': unit_number})
                 else:
                     patched_ihost['hostname'] = hostname
+                    patched_ihost['unit_number'] = unit_number
             else:
                 controller_0_exists = \
                     constants.CONTROLLER_0_HOSTNAME in existing_hostnames
@@ -3136,20 +3156,21 @@ class HostController(rest.RestController):
                 # the hostname.
                 if controller_0_exists:
                     hostname = constants.CONTROLLER_1_HOSTNAME
-                    if hostupdate:
-                        hostupdate.ihost_val_update({'hostname': hostname})
-                    else:
-                        patched_ihost['hostname'] = hostname
                 elif controller_1_exists:
                     hostname = constants.CONTROLLER_0_HOSTNAME
-                    if hostupdate:
-                        hostupdate.ihost_val_update({'hostname': hostname})
-                    else:
-                        patched_ihost['hostname'] = hostname
                 else:
                     raise wsme.exc.ClientSideError(
                         _("Attempting to provision a controller when none "
                           "exists. This is impossible."))
+                # Every system mode records the unit number, so a duplex
+                # system converted to multiplex already has it.
+                unit_number = cutils.get_controller_unit_from_hostname(hostname)
+                if hostupdate:
+                    hostupdate.ihost_val_update({'hostname': hostname,
+                                                 'unit_number': unit_number})
+                else:
+                    patched_ihost['hostname'] = hostname
+                    patched_ihost['unit_number'] = unit_number
 
             # Subfunctions can be set directly via the config file
             subfunctions = ','.join(tsc.subfunctions)
@@ -3620,6 +3641,13 @@ class HostController(rest.RestController):
         Perform semantic checks against oam interface to ensure validity of
         the node configuration prior to unlocking it.
         """
+        # Only the Service-Manager-managed controller pair participates in
+        # OAM. Controllers beyond the pair on a multiplex system do not get an
+        # OAM interface (see NetworkingPuppet), so do not require one here --
+        # matching how worker and storage nodes are not subject to this check.
+        if not cutils.is_sm_managed_controller(
+                pecan.request.dbapi.ihost_get(ihost['uuid'])):
+            return
         interfaces = (
             pecan.request.dbapi.iinterface_get_by_ihost(ihost['uuid']))
         for interface in interfaces:
@@ -5110,6 +5138,13 @@ class HostController(rest.RestController):
 
         ihost = hostupdate.ihost_patch
         delta = hostupdate.delta
+
+        # unit_number is assigned by the system when a controller is
+        # configured and is immutable thereafter; it is never operator-set.
+        if 'unit_number' in delta:
+            raise wsme.exc.ClientSideError(
+                _("The unit_number field can not be modified; it is assigned "
+                  "by the system when a controller is configured."))
 
         provision_state = [constants.UPGRADING, constants.PROVISIONED, constants.PROVISIONING]
         if hostupdate.ihost_orig['invprovision'] in provision_state:

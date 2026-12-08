@@ -32,6 +32,7 @@ class Host(base.SysinvObject):
             'forisystemid': utils.int_or_none,
             'isystem_uuid': utils.str_or_none,
             'peer_id': utils.int_or_none,
+            'unit_number': utils.int_or_none,
             'recordtype': utils.str_or_none,
 
             # 'created_at': utils.datetime_str_or_none,

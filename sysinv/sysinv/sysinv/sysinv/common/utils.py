@@ -1745,6 +1745,9 @@ def get_mate_controller_hostname(hostname=None):
         mate_hostname = constants.CONTROLLER_1_HOSTNAME
     elif hostname == constants.CONTROLLER_1_HOSTNAME:
         mate_hostname = constants.CONTROLLER_0_HOSTNAME
+    elif get_controller_unit_from_hostname(hostname) is not None:
+        # A controller outside the Service Manager pair has no mate.
+        return None
     else:
         raise exception.SysinvException(_(
             "Unknown local hostname: %s)" % hostname))
@@ -1767,6 +1770,24 @@ def get_controller_unit_number(host):
         return unit
 
     return get_controller_unit_from_hostname(host.hostname)
+
+
+def is_sm_managed_controller(host):
+    """Return True if the controller is part of the Service-Manager pair.
+
+    The first two controllers (unit numbers 0 and 1) are managed by the
+    Service Manager and carry the floating/HA roles. Controllers beyond the
+    pair (unit number >= 2 on a multiplex system) are not SM-managed.
+
+    A controller whose unit number cannot be derived is treated as
+    SM-managed. Controller hostnames are validated as controller-N, so
+    this does not happen in practice; if it did, keeping the pre-multiplex
+    behaviour is safer than dropping the host's floating and OAM handling.
+    """
+    if getattr(host, 'personality', None) != constants.CONTROLLER:
+        return False
+    unit = get_controller_unit_number(host)
+    return unit is None or unit < 2
 
 
 def format_address_name(hostname, network_type):
