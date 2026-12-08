@@ -567,6 +567,14 @@ class SystemController(rest.RestController):
             elif rpc_isystem.system_mode == constants.SYSTEM_MODE_SIMPLEX and \
                     new_system_mode == constants.SYSTEM_MODE_DUPLEX_DIRECT:
                 patched_system['capabilities']['simplex_to_duplex-direct_migration'] = True
+            elif (rpc_isystem.system_mode in (
+                    constants.SYSTEM_MODE_DUPLEX,
+                    constants.SYSTEM_MODE_DUPLEX_DIRECT) and
+                    new_system_mode == constants.SYSTEM_MODE_MULTIPLEX):
+                # Keep the floating etcd member serving until the membership
+                # audit has promoted fixed-2 and removed it.
+                patched_system['capabilities'][
+                    constants.ETCD_FLOATING_RETIREMENT_PENDING] = True
 
         if 'sdn_enabled' in updates:
             if sdn_enabled != rpc_isystem['capabilities']['sdn_enabled']:

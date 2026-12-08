@@ -181,6 +181,8 @@ def get_cluster_endpoints_from_db(dbapi, port=ETCD_SERVICE_PORT):
     Returns the fixed-0, fixed-1 and floating endpoints for the 3-member
     etcd cluster. The fixed instances are addressed by their per-controller
     cluster-host unit IPs; the floating instance uses the floating IP.
+    On multiplex there is one fixed endpoint per controller in the
+    inventory and no floating endpoint.
 
     A fixed member's address that does not exist is left out: controller-1
     during an SX to DX conversion, or a deleted controller. A missing
@@ -197,6 +199,21 @@ def get_cluster_endpoints_from_db(dbapi, port=ETCD_SERVICE_PORT):
         return utils.get_primary_address_by_name(
             dbapi, name, constants.NETWORK_TYPE_CLUSTER_HOST,
             raise_exc=True).address
+
+    if utils.is_multiplex_system(dbapi):
+        addresses = []
+        # Multiplex has no floating member: each controller in the
+        # inventory runs a fixed member at its own cluster-host address.
+        for host in dbapi.ihost_get_by_personality(constants.CONTROLLER):
+            try:
+                addresses.append(_address(host.hostname))
+            except exception.AddressNotFoundByName:
+                LOG.debug("No cluster-host address for %s, leaving it out of "
+                          "the etcd endpoint list", host.hostname)
+        return [
+            "https://%s:%s" % (utils.format_url_address(address), port)
+            for address in addresses
+        ]
 
     addresses = []
     for hostname in (constants.CONTROLLER_0_HOSTNAME,
@@ -639,6 +656,8 @@ ETCD_LEARNER_NOT_READY = 'in sync with leader'
 
 # Configured cluster size by system mode. Simplex runs the fixed member
 # alone; duplex and standard run fixed-0, fixed-1 and the floating member.
+# Multiplex has no floating member: every controller runs a fixed instance,
+# so the size is the controller count and is not a constant.
 ETCD_MEMBERS_SIMPLEX = 1
 ETCD_MEMBERS_DUPLEX = 3
 # Joined controllers needed before an etcd learner is promoted.
@@ -999,7 +1018,7 @@ def wait_for_promotion(name, timeout=ETCD_HEALTH_TIMEOUT, endpoint=None,
         time.sleep(ETCD_HEALTH_POLL_INTERVAL)
 
 
-def get_configured_member_count(system_mode):
+def get_configured_member_count(system_mode, controller_count=None):
     """Return the number of etcd members the system is configured for.
 
     The cluster size follows the system mode rather than the number of
@@ -1012,11 +1031,36 @@ def get_configured_member_count(system_mode):
     final count, so an alarm keyed to it would assert continuously and gate
     the very steps it exists to protect.
 
-    :param system_mode: the system mode, e.g. 'simplex' or 'duplex'
-    :returns: expected member count
+    :param system_mode: the system mode, e.g. 'simplex', 'duplex' or
+                        'multiplex'
+    :param controller_count: number of configured controllers. Required on
+                             multiplex, where the member count equals the
+                             number of configured controllers (one fixed
+                             member each, no floating member). Ignored for
+                             simplex and duplex, whose sizes are fixed.
+    :returns: expected member count for the given system mode
     """
     if system_mode == constants.SYSTEM_MODE_SIMPLEX:
         return ETCD_MEMBERS_SIMPLEX
+    elif system_mode == constants.SYSTEM_MODE_MULTIPLEX:
+        # No floating member on multiplex, so the size is one fixed instance
+        # per controller. The caller supplies the count because this module
+        # deliberately holds no database handle; falling back to the duplex
+        # size keeps an uninformed caller reporting the smaller cluster it
+        # would have reported before rather than asserting a false shortfall.
+        if controller_count:
+            return controller_count
+        # No count supplied. Returning the duplex size here would report a
+        # three-member cluster on a system that has no floating member at
+        # all, and would silently under-report a five-controller system as
+        # 'n/3'. Log it: a caller that omits the count on multiplex is a bug
+        # in the caller, and the wrong total is otherwise indistinguishable
+        # from a correct one.
+        LOG.warning("controller_count not supplied on multiplex; reporting "
+                    "against the duplex cluster size (%s). The caller should "
+                    "pass the configured controller count.",
+                    ETCD_MEMBERS_DUPLEX)
+        return ETCD_MEMBERS_DUPLEX
     return ETCD_MEMBERS_DUPLEX
 
 
@@ -1061,6 +1105,28 @@ def _resolve_name(name):
     return address
 
 
+def _controller_hostnames_in_hosts_file(hosts_file='/etc/hosts'):
+    """Return the controller-N names that have a cluster-host entry.
+
+    Unit numbers may have gaps and have no upper bound, so the names come
+    from what the system resolves, not from a fixed list.
+    """
+    suffix = '-%s' % constants.NETWORK_TYPE_CLUSTER_HOST
+    names = set()
+    try:
+        with open(hosts_file) as hosts:
+            for line in hosts:
+                for token in line.split('#')[0].split()[1:]:
+                    if token.endswith(suffix):
+                        host = token[:-len(suffix)]
+                        if utils.get_controller_unit_from_hostname(
+                                host) is not None:
+                            names.add(host)
+    except OSError as e:
+        LOG.warning("Cannot read %s: %s", hosts_file, e)
+    return sorted(names, key=utils.get_controller_unit_from_hostname)
+
+
 def get_cluster_endpoints():
     """Return a comma-separated endpoint list covering every member.
 
@@ -1078,9 +1144,18 @@ def get_cluster_endpoints():
     """
     # Deduplicated: on simplex the floating and controller-0 names resolve to
     # the same address, and listing it twice would have etcdctl weigh one
-    # member twice.
+    # member twice. The SM pair and floating names come first; the multiplex
+    # controller names follow, so a 5- or 7-controller cluster can still be
+    # reached when controller-0 and controller-1 are both down.
+    candidate_names = list(ETCD_CLUSTER_HOST_NAMES)
+    for hostname in _controller_hostnames_in_hosts_file():
+        name = utils.format_address_name(hostname,
+                                         constants.NETWORK_TYPE_CLUSTER_HOST)
+        if name not in candidate_names:
+            candidate_names.append(name)
+
     addresses = []
-    for name in ETCD_CLUSTER_HOST_NAMES:
+    for name in candidate_names:
         address = _resolve_name(name)
         if address and address not in addresses:
             addresses.append(address)
@@ -1096,7 +1171,7 @@ def get_cluster_endpoints():
     return ','.join(endpoints)
 
 
-def get_cluster_health(endpoint=None, system_mode=None):
+def get_cluster_health(endpoint=None, system_mode=None, controller_count=None):
     """Return (healthy_count, total_count, unhealthy_names) for the cluster.
 
     A member is counted healthy when it is a voting member and its
@@ -1112,6 +1187,8 @@ def get_cluster_health(endpoint=None, system_mode=None):
                      member's cluster-host endpoint is used
     :param system_mode: system mode used to derive the configured size;
                         when omitted the registered count is used
+    :param controller_count: number of configured controllers, required on
+                             multiplex where the cluster size is not fixed
     """
     if endpoint is None:
         endpoint = get_cluster_endpoints()
@@ -1119,7 +1196,8 @@ def get_cluster_health(endpoint=None, system_mode=None):
     if system_mode is None:
         total = None
     else:
-        total = get_configured_member_count(system_mode)
+        total = get_configured_member_count(system_mode,
+                                            controller_count=controller_count)
 
     members = get_members(endpoint)
     if not members:
@@ -1148,6 +1226,13 @@ def get_cluster_health(endpoint=None, system_mode=None):
 
     if total is None:
         total = len(members)
+    elif system_mode == constants.SYSTEM_MODE_MULTIPLEX:
+        # Never report fewer than the voters actually registered. A voter
+        # left behind by a removed controller still counts towards quorum,
+        # so against the configured size alone it would go unreported:
+        # two controllers configured, two healthy, the third voter dead.
+        voters = sum(1 for member in members if is_voting_member(member))
+        total = max(total, voters)
 
     # A member that should exist but was never registered is missing rather
     # than unhealthy; report it so the count and the names agree.

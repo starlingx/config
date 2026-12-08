@@ -208,6 +208,13 @@ CONTROLLER_1_HOSTNAME = '%s-1' % CONTROLLER_HOSTNAME
 # Service Manager runs on the first two controllers only. Every mode has
 # these; multiplex adds more alongside them.
 CONTROLLER_SM_PAIR_HOSTNAMES = [CONTROLLER_0_HOSTNAME, CONTROLLER_1_HOSTNAME]
+
+# System capability set when a duplex system becomes multiplex, and
+# cleared by the etcd membership audit once the floating etcd member has
+# been removed. While it is set, the floating etcd service stays
+# provisioned so that its member keeps serving until fixed-2 votes.
+ETCD_FLOATING_RETIREMENT_PENDING = 'etcd_floating_retirement_pending'
+
 CONTROLLER_GATEWAY = '%s-gateway' % CONTROLLER_HOSTNAME
 CONTROLLER_CINDER = '%s-cinder' % CONTROLLER_HOSTNAME
 CONTROLLER_0_MGMT = '%s-mgmt' % CONTROLLER_0_HOSTNAME
