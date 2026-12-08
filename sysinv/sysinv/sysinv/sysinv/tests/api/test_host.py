@@ -4715,3 +4715,187 @@ class TestMultiplexControllerNaming(base.FunctionalTest):
         self.assertRaises(wsme.exc.ClientSideError,
                           self.controller._controller_storage_node_setup,
                           hostupdate.ihost_patch, hostupdate)
+
+
+class TestMultiplexLockChecks(base.FunctionalTest):
+    """Quorum-based lock guard and the Service Manager pair guard."""
+
+    UP = {'administrative': constants.ADMIN_UNLOCKED,
+          'operational': constants.OPERATIONAL_ENABLED,
+          'availability': constants.AVAILABILITY_AVAILABLE,
+          'invprovision': constants.PROVISIONED,
+          'ihost_action': None}
+    LOCKED = dict(administrative=constants.ADMIN_LOCKED,
+                  operational=constants.OPERATIONAL_DISABLED,
+                  availability=constants.AVAILABILITY_ONLINE)
+    DOWN = dict(operational=constants.OPERATIONAL_DISABLED,
+                availability=constants.AVAILABILITY_OFFLINE)
+    # Maintenance reports a failed host as disabled-failed; sysinv has no
+    # constant for the 'failed' availability.
+    FAILED = dict(operational=constants.OPERATIONAL_DISABLED,
+                  availability='failed')
+
+    def setUp(self):
+        super(TestMultiplexLockChecks, self).setUp()
+        p = mock.patch.object(host_controller.pecan, 'request')
+        self.mock_request = p.start()
+        self.addCleanup(p.stop)
+
+    def _host(self, unit, **state):
+        row = dict(self.UP, uuid='uuid-%d' % unit,
+                   hostname='controller-%d' % unit)
+        row.update(state)
+        return row
+
+    def _lock(self, target, *others):
+        hosts = [target] + list(others)
+        self.mock_request.dbapi.ihost_get_by_personality.return_value = hosts
+        hostupdate = mock.Mock(ihost_orig=target)
+        host_controller.HostController._check_multiplex_lock_controller(
+            hostupdate)
+
+    def _rejected(self, *args):
+        return self.assertRaises(wsme.exc.ClientSideError, self._lock, *args)
+
+    def test_lock_allowed_when_everything_is_up(self):
+        self._lock(self._host(1), self._host(0), self._host(2))
+
+    def test_a_controller_being_added_is_not_counted(self):
+        # Three provisioned controllers and a fourth added but not
+        # installed: etcd has three voters and tolerates one, so a lock of
+        # an enabled controller is allowed.
+        adding = dict(self.LOCKED, invprovision=constants.UNPROVISIONED)
+        self._lock(self._host(2), self._host(0), self._host(1),
+                   self._host(3, **adding))
+
+    def test_three_controllers_tolerate_one_locked(self):
+        exc = self._rejected(self._host(1), self._host(0),
+                             self._host(2, **self.LOCKED))
+        self.assertEqual(
+            "controller-1 : Rejected: a multiplex system with 3 controllers "
+            "keeps its etcd quorum with at most 1 locked or down, and "
+            "controller-2 is already locked or down.", str(exc))
+
+    def test_two_provisioned_controllers_reject_with_no_down_list(self):
+        # While controller-2 is still being added only the SM pair is
+        # provisioned, so no member can be spared and none is down yet.
+        exc = self._rejected(self._host(1), self._host(0))
+        self.assertEqual(
+            "controller-1 : Rejected: a multiplex system with 2 controllers "
+            "keeps its etcd quorum with at most 0 locked or down.", str(exc))
+
+    def test_a_controller_being_locked_counts_as_locked(self):
+        for action in (constants.LOCK_ACTION, constants.FORCE_LOCK_ACTION):
+            self._rejected(self._host(1), self._host(0),
+                           self._host(2, ihost_action=action))
+
+    def test_a_down_controller_counts_against_the_quorum(self):
+        self._rejected(self._host(1), self._host(0),
+                       self._host(2, **self.DOWN))
+
+    def test_degraded_controller_is_still_guarded(self):
+        # A degraded controller is a running member, so locking it with
+        # another member down still costs the quorum.
+        degraded = dict(availability=constants.AVAILABILITY_DEGRADED)
+        self._rejected(self._host(1, **degraded), self._host(0),
+                       self._host(2, **self.DOWN))
+
+    def test_degraded_peer_still_counts_as_a_member(self):
+        degraded = dict(availability=constants.AVAILABILITY_DEGRADED)
+        self._lock(self._host(1), self._host(0, **degraded), self._host(2))
+
+    def test_locking_an_offline_controller_is_allowed(self):
+        self._lock(self._host(2, **self.DOWN), self._host(0), self._host(1))
+
+    def test_locking_a_disabled_failed_controller_is_allowed(self):
+        self._lock(self._host(2, **self.FAILED), self._host(0),
+                   self._host(1))
+
+    def test_a_failed_controller_can_be_locked_while_another_is_locked(self):
+        # Locking a controller that is already down takes no member away.
+        self._lock(self._host(2, **self.FAILED), self._host(0),
+                   self._host(1, **self.LOCKED))
+
+    def test_five_controllers_tolerate_two_locked_or_down(self):
+        self._lock(self._host(3), self._host(0), self._host(1),
+                   self._host(2, **self.LOCKED), self._host(4))
+
+    def test_five_controllers_reject_a_third(self):
+        exc = self._rejected(self._host(3), self._host(0), self._host(1),
+                             self._host(2, **self.LOCKED),
+                             self._host(4, **self.DOWN))
+        self.assertIn("at most 2 locked or down, and controller-2, "
+                      "controller-4 are already locked or down", str(exc))
+
+    def test_seven_controllers_tolerate_three_locked_or_down(self):
+        self._lock(self._host(6), self._host(0), self._host(1),
+                   self._host(2, **self.LOCKED), self._host(3, **self.DOWN),
+                   self._host(4), self._host(5))
+
+    def test_seven_controllers_reject_a_fourth(self):
+        exc = self._rejected(self._host(6), self._host(0), self._host(1),
+                             self._host(2, **self.LOCKED),
+                             self._host(3, **self.DOWN),
+                             self._host(4, **self.FAILED), self._host(5))
+        self.assertIn("with 7 controllers keeps its etcd quorum with at most "
+                      "3 locked or down", str(exc))
+
+    def _sm_check(self, action, target, *others, **kwargs):
+        hosts = [target] + list(others)
+        self.mock_request.dbapi.ihost_get_by_personality.return_value = hosts
+        self.mock_request.dbapi.isystem_get_one.return_value = mock.Mock(
+            system_mode=constants.SYSTEM_MODE_MULTIPLEX)
+        host_controller.HostController._check_multiplex_sm_controller_remains(
+            dict(target, personality=constants.CONTROLLER), action, **kwargs)
+
+    def test_delete_of_a_locked_online_controller_at_three_is_allowed(self):
+        # As on duplex, a locked controller can be deleted to replace it,
+        # whether it is powered on or not.
+        self._sm_check(constants.DELETE_ACTION, self._host(2, **self.LOCKED),
+                       self._host(0), self._host(1))
+        self._sm_check(constants.DELETE_ACTION, self._host(1, **self.LOCKED),
+                       self._host(0), self._host(2))
+
+    def test_delete_of_an_sm_controller_needs_the_other_in_service(self):
+        exc = self.assertRaises(
+            wsme.exc.ClientSideError, self._sm_check, constants.DELETE_ACTION,
+            self._host(1, **self.LOCKED), self._host(0, **self.DOWN),
+            self._host(2))
+        self.assertEqual(
+            "controller-1 : Rejected: host-delete would leave no Service "
+            "Manager controller (controller-0 or controller-1) unlocked and "
+            "enabled.", str(exc))
+
+    def test_delete_with_a_degraded_mate_is_allowed(self):
+        degraded = dict(availability=constants.AVAILABILITY_DEGRADED)
+        self._sm_check(constants.DELETE_ACTION, self._host(1, **self.LOCKED),
+                       self._host(0, **degraded), self._host(2))
+
+    def test_lock_with_a_degraded_mate_is_rejected(self):
+        degraded = dict(availability=constants.AVAILABILITY_DEGRADED)
+        exc = self.assertRaises(
+            wsme.exc.ClientSideError, self._sm_check, constants.LOCK_ACTION,
+            self._host(1), self._host(0, **degraded), self._host(2),
+            require_available=True)
+        self.assertEqual(
+            "controller-1 : Rejected: host-lock would leave no Service "
+            "Manager controller (controller-0 or controller-1) unlocked, "
+            "enabled and not degraded.", str(exc))
+
+    def test_force_lock_with_a_degraded_mate_is_allowed(self):
+        degraded = dict(availability=constants.AVAILABILITY_DEGRADED)
+        self._sm_check(constants.LOCK_ACTION, self._host(1),
+                       self._host(0, **degraded), self._host(2),
+                       require_available=False)
+
+    def test_lock_of_an_sm_controller_needs_the_other_in_service(self):
+        # Five controllers tolerate two out of service for etcd, but the
+        # platform still needs one Service Manager controller.
+        self.assertRaises(
+            wsme.exc.ClientSideError, self._sm_check, constants.LOCK_ACTION,
+            self._host(1), self._host(0, **self.LOCKED), self._host(2),
+            self._host(3), self._host(4))
+
+    def test_controllers_past_the_pair_are_not_held_by_the_sm_rule(self):
+        self._sm_check(constants.DELETE_ACTION, self._host(2, **self.LOCKED),
+                       self._host(0, **self.DOWN), self._host(1, **self.LOCKED))

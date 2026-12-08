@@ -231,6 +231,17 @@ class LdapPuppet(base.BasePuppet):
         # Rest of the configuration is required only for controller hosts
         unit = utils.get_controller_unit_number(host)
         if unit is not None:
+            if not utils.is_sm_managed_controller(host):
+                # The LDAP server runs on controller-0 and controller-1
+                # only; controller-2 and up are clients of the
+                # floating address and carry no syncrepl server id.
+                return {
+                    'platform::ldap::params::ldapserver_remote':
+                        ldapserver_remote,
+                    'platform::ldap::params::ldapserver_host':
+                        ldapserver_host,
+                    'platform::ldap::params::bind_anonymous': True,
+                }
             # The syncrepl server id follows the controller unit number and
             # is 1-based: controller-0 carries 001 and controller-1 002.
             server_id = '%03d' % (unit + 1)
