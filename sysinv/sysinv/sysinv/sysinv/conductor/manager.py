@@ -10113,8 +10113,10 @@ class ConductorManager(service.PeriodicService):
             # absent by design, so a floating member failure still alarms.
             registered_only = self._etcd_fixed_members_absent()
             system = self.dbapi.isystem_get_one()
+            # Alarms follow provisioned instances: a controller that
+            # has been added but not yet provisioned must not raise the alarm.
             controller_count = len(
-                self.dbapi.ihost_get_by_personality(constants.CONTROLLER))
+                cutils.get_provisioned_controllers(self.dbapi))
             healthy, total, unhealthy = etcd.get_cluster_health(
                 system_mode=None if registered_only else system.system_mode,
                 controller_count=controller_count)
