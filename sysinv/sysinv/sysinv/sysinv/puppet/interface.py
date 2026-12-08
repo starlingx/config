@@ -1365,9 +1365,13 @@ def get_sriov_config(context, iface):
 
     get_sriov_vf_config(context, iface, port, vf_config)
 
+    # Embed double quotes in the value (as done for platform_cpu_list) so it
+    # stays a string through a YAML load/dump that does not know about
+    # quoted_str, e.g. the previous release's conductor merging config into
+    # this hieradata during an upgrade.
     app_cpu_list = context.get('application_cpu_list')
     if app_cpu_list:
-        app_cpu_list = quoted_str(app_cpu_list)
+        app_cpu_list = '"%s"' % app_cpu_list
 
     config = {
         'ifname': iface['ifname'],
@@ -2203,8 +2207,12 @@ def _get_ae_capped_channels(context, iface, channels):
     """Determine the channel count for an AE interface, capped at the
     minimum maxchannels across all member ports.
 
-    Returns the capped channel count, or None if any member port does
-    not support configurable channels (maxchannels unknown).
+    A member whose maxchannels is unknown does not constrain the result.
+    This happens when the NIC does not support 'ethtool -l', or when the
+    agent has not yet reported the value (e.g. immediately after an
+    upgrade from a release that did not report it). The puppet resource
+    caps the value against the live 'ethtool -l' maximum and skips ports
+    that do not support channels.
     """
     for lower_ifname in iface.get('uses', []):
         lower_iface = context['interfaces'].get(lower_ifname)
@@ -2215,11 +2223,9 @@ def _get_ae_capped_channels(context, iface, channels):
             continue
         max_ch = port.get('maxchannels', None)
         if max_ch is None:
-            ifname = iface.get('ifname', None)
-            LOG.warning(f"Skipping channel configuration for AE {ifname}: "
-                f"member {lower_ifname} does not support configurable channels "
-                f"(maxchannels unknown).")
-            return None
+            LOG.info(f"AE {iface.get('ifname', None)}: member {lower_ifname} "
+                     "maxchannels unknown, not capping from the database.")
+            continue
         if channels > max_ch:
             channels = max_ch
     return channels
@@ -2262,15 +2268,20 @@ def _build_iface_channel_config(context, iface, config,
                     if port:
                         max_channels = port.get('maxchannels', None)
                         if max_channels is None:
-                            # NIC does not support ethtool channel queries
-                            # (e.g. virtual e1000). Skip channel configuration.
-                            ifname = iface.get('ifname', None)
-                            LOG.warning(
-                                f"Skipping channel configuration for {ifname}: "
-                                f"NIC does not support configurable channels "
-                                f"(maxchannels unknown).")
-                            return
-                        if channels > max_channels:
+                            # maxchannels is unknown: either the NIC does
+                            # not support 'ethtool -l' (e.g. virtual e1000)
+                            # or the agent has not reported it yet, which is
+                            # the case after an upgrade from a release that
+                            # did not report it. The two cannot be told
+                            # apart here, so emit the uncapped value. The
+                            # puppet resource caps it at the live ethtool
+                            # maximum and skips ports without channel
+                            # support.
+                            LOG.info(
+                                f"maxchannels unknown for "
+                                f"{iface.get('ifname', None)}, not capping "
+                                f"channels from the database.")
+                        elif channels > max_channels:
                             channels = max_channels
 
         if not channels:

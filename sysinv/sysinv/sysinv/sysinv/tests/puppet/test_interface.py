@@ -16,6 +16,7 @@ from sysinv.common import utils
 from sysinv.common import constants
 from sysinv.puppet import interface
 from sysinv.puppet import puppet
+from sysinv.puppet import quoted_str
 from sysinv.objects import base as objbase
 
 from sysinv.tests.db import base as dbbase
@@ -1386,6 +1387,9 @@ class InterfaceTestCase2(InterfaceTestCaseMixin, dbbase.BaseHostTestCase):
                           vf_config=None):
         if vf_config is None:
             vf_config = {}
+        app_cpu_list = self.context.get('application_cpu_list')
+        if app_cpu_list:
+            app_cpu_list = '"%s"' % app_cpu_list
         config = {'ifname': ifname,
                   'addr': pf_addr if pf_addr else self.port['pciaddr'],
                   'device_id': device_id,
@@ -1393,8 +1397,7 @@ class InterfaceTestCase2(InterfaceTestCaseMixin, dbbase.BaseHostTestCase):
                   'port_name': port_name,
                   'up_requirement': up_requirement,
                   'num_channels': self.port['numchannels'],
-                  'application_cpu_list':
-                      self.context.get('application_cpu_list'),
+                  'application_cpu_list': app_cpu_list,
                   'vf_config': vf_config}
 
         return config
@@ -2201,6 +2204,70 @@ class InterfaceTestCase2(InterfaceTestCaseMixin, dbbase.BaseHostTestCase):
             vf_config=expected_vf_config)
         self.assertEqual(expected, config)
 
+    def _create_sriov_iface_for_app_cpus(self):
+        self._create_sriov_vf_config(
+            constants.SRIOV_DRIVER_TYPE_NETDEVICE, 'iavf',
+            "0000:81:00.0", 1)
+
+    def _get_sriov_config_with_app_cpus(self, app_cpu_list):
+        self.context['application_cpu_list'] = app_cpu_list
+        return interface.get_sriov_config(self.context, self.iface)
+
+    def test_get_sriov_config_application_cpu_list_double_quoted(self):
+        """The cpulist is written with embedded double quotes."""
+        self._create_sriov_iface_for_app_cpus()
+        config = self._get_sriov_config_with_app_cpus('23,87')
+        self.assertEqual('"23,87"', config['application_cpu_list'])
+        self.assertIs(str, type(config['application_cpu_list']))
+
+    def test_get_sriov_config_application_cpu_list_empty(self):
+        """No application CPUs: the value is left empty, not quoted."""
+        self._create_sriov_iface_for_app_cpus()
+        config = self._get_sriov_config_with_app_cpus('')
+        self.assertEqual('', config['application_cpu_list'])
+
+    def test_get_sriov_config_application_cpu_list_survives_rewrite(self):
+        """The cpulist must stay a string after the hieradata is loaded
+        and dumped again by code that does not know about quoted_str.
+
+        During an upgrade, the previous release's conductor merges config
+        into this release's hieradata with yaml.load()/yaml.dump(). A bare
+        cpulist such as 23,87 or 0,64 is then written unquoted, and puppet's
+        YAML parser (Psych) reads it as an integer (2387, 52).
+        """
+        self._create_sriov_iface_for_app_cpus()
+        for cpu_list in ['23,87', '0,64', '2-15,34-47', '5']:
+            config = self._get_sriov_config_with_app_cpus(cpu_list)
+            hieradata = {
+                'platform::network::interfaces::sriov::sriov_config':
+                    {'sriov1': config}}
+
+            # Written by this release.
+            written = yaml.dump(hieradata, default_flow_style=False)
+
+            # Rewritten by the previous release's conductor
+            # (puppet.py _merge_host_config / _write_config).
+            loaded = yaml.load(written, Loader=yaml.FullLoader)
+            loaded.update({'platform::config::params::config_uuid': 'x'})
+            rewritten = yaml.dump(loaded, default_flow_style=False)
+
+            self.assertIn("application_cpu_list: '\"%s\"'" % cpu_list,
+                          rewritten, cpu_list)
+            value = yaml.load(rewritten, Loader=yaml.FullLoader)[
+                'platform::network::interfaces::sriov::sriov_config'][
+                'sriov1']['application_cpu_list']
+            self.assertEqual('"%s"' % cpu_list, value, cpu_list)
+
+    def test_quoted_str_cpulist_loses_quotes_on_rewrite(self):
+        """Documents why quoted_str is not used for application_cpu_list:
+        the single quotes it forces are dropped by a plain load/dump."""
+        written = yaml.dump({'v': quoted_str('23,87')},
+                            default_flow_style=False)
+        self.assertEqual("v: '23,87'", written.strip())
+        rewritten = yaml.dump(yaml.load(written, Loader=yaml.FullLoader),
+                              default_flow_style=False)
+        self.assertEqual("v: 23,87", rewritten.strip())
+
     def test_get_sriov_config_iftype_vf(self):
         self._create_host_and_interface(
             constants.INTERFACE_CLASS_PCI_SRIOV,
@@ -2561,12 +2628,16 @@ class InterfaceTestCase2(InterfaceTestCaseMixin, dbbase.BaseHostTestCase):
         # not just the 2 primary thread siblings.
         self.assertEqual(count, 4)
 
-    def test_channel_config_skipped_when_maxchannels_unsupported(self):
-        """Test that channel hieradata is NOT generated when maxchannels is None.
+    def test_channel_config_uncapped_when_maxchannels_unknown(self):
+        """Test that channel hieradata is generated, uncapped, when
+        maxchannels is None.
 
-        This emulates a virtual NIC (e.g. VirtualBox e1000) where
-        'ethtool -l' is not supported, so the agent reports
-        maxchannels=None for the port.
+        maxchannels is None either because the NIC does not support
+        'ethtool -l' (e.g. virtual e1000) or because the agent has not
+        reported it yet (e.g. right after an upgrade from a release that
+        did not report it). The two cannot be told apart in the database,
+        so the value is emitted and the puppet resource caps it against
+        'ethtool -l' and skips ports without channel support.
         """
         self._create_host_and_interface(
             constants.INTERFACE_CLASS_PLATFORM,
@@ -2575,8 +2646,6 @@ class InterfaceTestCase2(InterfaceTestCaseMixin, dbbase.BaseHostTestCase):
             maxchannels=None,
             numchannels=None)
         self._do_update_context()
-        # Ensure platform_cpu_count > 0 so the default channels logic runs
-        # (test DB has no CPU entries, so _get_cpu_count returns 0)
         self.context['platform_cpu_count'] = 4
 
         config = {
@@ -2585,8 +2654,10 @@ class InterfaceTestCase2(InterfaceTestCaseMixin, dbbase.BaseHostTestCase):
         interface.generate_data_iface_channels(
             self.context, config, self.dbapi)
 
-        # Channel config should be empty — NIC doesn't support channels
-        self.assertEqual(config[interface.CHANNEL_CONFIG_RESOURCE], {})
+        self.assertEqual(
+            [v['channels']
+             for v in config[interface.CHANNEL_CONFIG_RESOURCE].values()],
+            [4])
 
     def test_channel_config_generated_for_platform_interface(self):
         """Test that channel hieradata IS generated when maxchannels is known.
