@@ -18216,16 +18216,12 @@ class KubeApiserverEtcdServersTestCase(base.DbTestCase):
                               '_apply_kube_apiserver_etcd_servers')
         self.mock_apply = p.start()
         self.addCleanup(p.stop)
-        p = mock.patch('sysinv.common.etcd.get_cluster_endpoints',
-                       return_value=self.C0)
-        p.start()
-        self.addCleanup(p.stop)
         self.members = [self._member('fixed-0', self.C0),
                         self._member('fixed-1', self.C1),
                         self._member('fixed-2', self.C2)]
         p = mock.patch('sysinv.common.etcd.get_members',
                        side_effect=lambda endpoint=None: self.members)
-        p.start()
+        self.mock_get_members = p.start()
         self.addCleanup(p.stop)
 
     @staticmethod
@@ -18265,6 +18261,14 @@ class KubeApiserverEtcdServersTestCase(base.DbTestCase):
 
     def _applied_to(self):
         return [c[0][1].hostname for c in self.mock_apply.call_args_list]
+
+    def test_membership_is_read_through_the_inventory_endpoints(self):
+        self._all_pods([self.C0, self.C1, self.C2])
+
+        self.service._reconcile_kube_apiserver_etcd_servers(self.context)
+
+        self.mock_get_members.assert_called_once_with(
+            endpoint=','.join([self.C0, self.C1, self.C2]))
 
     def test_a_stale_apiserver_is_updated(self):
         self._all_pods([self.C0, self.C1, self.C2])

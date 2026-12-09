@@ -10695,7 +10695,10 @@ class ConductorManager(service.PeriodicService):
         if not cutils.is_multiplex_system(self.dbapi):
             return
 
-        members = etcd.get_members(endpoint=etcd.get_cluster_endpoints())
+        # The inventory drives the membership, so read the endpoints from it.
+        endpoints = etcd.get_cluster_endpoints_from_db(self.dbapi)
+        members = etcd.get_members(
+            endpoint=','.join(endpoints) if endpoints else None)
         if not members or any(not member.get('name') or
                               not etcd.is_voting_member(member)
                               for member in members):
