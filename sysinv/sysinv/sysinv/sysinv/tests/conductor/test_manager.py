@@ -16437,6 +16437,233 @@ class EtcdLearnerPromotionTestCase(base.DbTestCase):
         mock_healthy.assert_not_called()
 
 
+class EtcdApiserverServersSyncTestCase(base.DbTestCase):
+    """Tests for the kube-apiserver etcd server list kept by the audit.
+
+    Covers:
+      - a controller whose list names a learner is updated to the voters
+      - a controller whose list matches the voters is left alone
+      - a controller still on the old list after a reboot or a later
+        config update is updated again after the retry interval
+      - a failed apply is retried only after the retry interval, and a
+        membership change is applied at once
+      - a locked, not ready or unreadable controller is skipped
+      - nothing is done during a conversion or without membership
+      - the audit syncs only when no deploy is in progress
+    """
+
+    VOTERS = ['https://192.168.206.2:2379']
+    ALL = ['https://192.168.206.2:2379',
+           'https://192.168.206.3:2379',
+           'https://192.168.206.1:2379']
+
+    def setUp(self):
+        super(EtcdApiserverServersSyncTestCase, self).setUp()
+        self.service = manager.ConductorManager('test-host', 'test-topic')
+        self.service.dbapi = self.dbapi
+        self.context = context.get_admin_context()
+        # hostname -> list its kube-apiserver runs with
+        self.running = {'controller-0': self.ALL, 'controller-1': self.ALL}
+
+        patches = {
+            'members': mock.patch('sysinv.common.etcd.get_members',
+                                  return_value=[{'name': 'fixed-0'}]),
+            'voting': mock.patch(
+                'sysinv.common.etcd.get_voting_endpoints_from_db',
+                return_value=self.VOTERS),
+            'current': mock.patch(
+                'sysinv.common.etcd.get_apiserver_endpoints',
+                side_effect=lambda hostname: self.running.get(hostname)),
+            'migration': mock.patch(
+                'sysinv.common.utils.is_simplex_to_duplex_migration',
+                return_value=False),
+            'update': mock.patch.object(self.service, '_config_update_hosts',
+                                        return_value='uuid'),
+            'apply': mock.patch.object(self.service,
+                                       '_config_apply_runtime_manifest'),
+            'ready': mock.patch.object(self.service,
+                                       '_host_state_allows_hieradata',
+                                       return_value=True),
+        }
+        self.mocks = {}
+        for name, p in patches.items():
+            self.mocks[name] = p.start()
+            self.addCleanup(p.stop)
+
+        # controller-0 runs; controller-1 is locked while it installs.
+        self.c0 = dbutils.create_test_ihost(
+            personality=constants.CONTROLLER, hostname='controller-0',
+            uuid=str(uuid.uuid4()), mgmt_mac='00:11:22:33:44:05',
+            administrative=constants.ADMIN_UNLOCKED,
+            operational=constants.OPERATIONAL_ENABLED)
+        self.c1 = dbutils.create_test_ihost(
+            personality=constants.CONTROLLER, hostname='controller-1',
+            uuid=str(uuid.uuid4()), mgmt_mac='00:11:22:33:44:15',
+            administrative=constants.ADMIN_LOCKED,
+            operational=constants.OPERATIONAL_DISABLED)
+
+    def _set(self, host, **values):
+        self.dbapi.ihost_update(host.uuid, values)
+
+    def _sync(self):
+        self.service._sync_kube_apiserver_etcd_servers(self.context)
+
+    def _updated(self):
+        return self.mocks['apply'].call_args[0][2]['host_uuids']
+
+    def test_a_list_naming_a_learner_is_replaced(self):
+        self._sync()
+
+        self.mocks['apply'].assert_called_once()
+        config_dict = self.mocks['apply'].call_args[0][2]
+        self.assertEqual(
+            ['platform::kubernetes::master::change_apiserver_parameters'],
+            config_dict['classes'])
+        self.assertEqual([constants.CONTROLLER], config_dict['personalities'])
+        # The locked controller-1 is left alone.
+        self.assertEqual([self.c0.uuid], config_dict['host_uuids'])
+        self.mocks['update'].assert_called_once_with(
+            self.context, [constants.CONTROLLER], host_uuids=[self.c0.uuid])
+
+    def test_only_controllers_that_differ_are_updated(self):
+        self._set(self.c1, administrative=constants.ADMIN_UNLOCKED)
+        self.running['controller-0'] = list(reversed(self.VOTERS))
+
+        self._sync()
+
+        self.assertEqual([self.c1.uuid], self._updated())
+
+    def test_a_matching_list_is_left_alone(self):
+        self._set(self.c1, administrative=constants.ADMIN_UNLOCKED)
+        self.running = {'controller-0': self.VOTERS,
+                        'controller-1': self.VOTERS}
+
+        self._sync()
+
+        self.mocks['apply'].assert_not_called()
+
+    @mock.patch('time.monotonic')
+    def test_a_controller_left_on_the_old_list_is_updated_again(
+            self, mock_time):
+        # Both controllers are asked for the new list. controller-1 reboots
+        # before it applies it, and catches up with later config updates
+        # without running the apiserver update.
+        mock_time.return_value = 1000
+        self._set(self.c1, administrative=constants.ADMIN_UNLOCKED)
+        self._sync()
+        self.assertEqual(sorted([self.c0.uuid, self.c1.uuid]),
+                         sorted(self._updated()))
+
+        self.running['controller-0'] = self.VOTERS
+        self._set(self.c1, config_target='later', config_applied='later')
+        mock_time.return_value = 1000 + 180
+        self._sync()
+        self.assertEqual(1, self.mocks['apply'].call_count)
+
+        mock_time.return_value = 1000 + manager.KUBE_ETCD_SERVERS_RETRY_SECONDS
+        self._sync()
+        self.assertEqual(2, self.mocks['apply'].call_count)
+        self.assertEqual([self.c1.uuid], self._updated())
+
+        # Once controller-1 runs with it too, nothing more is done.
+        self.running['controller-1'] = self.VOTERS
+        mock_time.return_value = 1000 + 3 * manager.KUBE_ETCD_SERVERS_RETRY_SECONDS
+        self._sync()
+        self.assertEqual(2, self.mocks['apply'].call_count)
+
+    @mock.patch('time.monotonic')
+    def test_a_controller_is_updated_as_soon_as_it_is_ready(
+            self, mock_time):
+        # controller-1 is unlocked but still being provisioned, so it
+        # cannot take a runtime update yet. It is updated on the first pass
+        # after it can, without waiting for the retry interval.
+        mock_time.return_value = 1000
+        self._set(self.c1, administrative=constants.ADMIN_UNLOCKED)
+        self.mocks['ready'].side_effect = (
+            lambda h: h.hostname == 'controller-0')
+        self._sync()
+        self.assertEqual([self.c0.uuid], self._updated())
+
+        self.mocks['ready'].side_effect = None
+        mock_time.return_value = 1000 + 180
+        self._sync()
+        self.assertEqual(2, self.mocks['apply'].call_count)
+        self.assertEqual([self.c1.uuid], self._updated())
+
+    @mock.patch('time.monotonic')
+    def test_a_failed_apply_is_retried_after_the_interval(self, mock_time):
+        # The running list did not change after the first pass, so the
+        # next pass must not restart kube-apiserver again.
+        mock_time.return_value = 1000
+        self._sync()
+        mock_time.return_value = 1000 + 180
+        self._sync()
+        self.assertEqual(1, self.mocks['apply'].call_count)
+
+        # After the interval the same list is applied again.
+        mock_time.return_value = 1000 + manager.KUBE_ETCD_SERVERS_RETRY_SECONDS
+        self._sync()
+        self.assertEqual(2, self.mocks['apply'].call_count)
+
+        # A membership change is a new list and is applied at once.
+        self.mocks['voting'].return_value = self.ALL[:2]
+        self._sync()
+        self.assertEqual(3, self.mocks['apply'].call_count)
+
+    def test_an_unreadable_controller_is_skipped(self):
+        # Comparing against a guess would restart kube-apiserver for
+        # nothing.
+        self._set(self.c1, administrative=constants.ADMIN_UNLOCKED)
+        self.running['controller-0'] = None
+
+        self._sync()
+
+        self.assertEqual([self.c1.uuid], self._updated())
+
+    def test_nothing_is_done_during_a_conversion(self):
+        self.mocks['migration'].return_value = True
+
+        self._sync()
+
+        self.mocks['members'].assert_not_called()
+        self.mocks['apply'].assert_not_called()
+
+    def test_nothing_is_done_without_membership(self):
+        self.mocks['members'].return_value = []
+
+        self._sync()
+
+        self.mocks['voting'].assert_not_called()
+        self.mocks['apply'].assert_not_called()
+
+    def _run_audit(self, state):
+        upgrade = mock.Mock(state=state) if state else None
+        with mock.patch.object(self.service, '_upgrade_in_progress',
+                               return_value=upgrade), \
+                mock.patch.object(self.service,
+                                  '_etcd_membership_audit_allowed',
+                                  return_value=True), \
+                mock.patch.object(self.service,
+                                  'add_fixed_etcd_members_for_upgrade'), \
+                mock.patch.object(self.service,
+                                  'migrate_etcd_simplex_to_duplex'), \
+                mock.patch.object(self.service, '_reconcile_etcd_learners'), \
+                mock.patch.object(self.service,
+                                  '_sync_kube_apiserver_etcd_servers') as sync:
+            self.service._audit_etcd_cluster_membership(self.context)
+        return sync
+
+    @mock.patch('sysinv.common.utils.is_aio_simplex_system',
+                return_value=False)
+    def test_the_audit_syncs_without_a_deploy(self, _mock_simplex):
+        self._run_audit(None).assert_called_once_with(self.context)
+
+    @mock.patch('sysinv.common.utils.is_aio_simplex_system',
+                return_value=False)
+    def test_the_audit_does_not_sync_during_a_deploy(self, _mock_simplex):
+        self._run_audit(constants.DEPLOY_STATE_ACTIVATE).assert_not_called()
+
+
 class EtcdMembershipAuditGuardTestCase(base.DbTestCase):
     """The audit must not touch membership on an unconfigured system."""
 

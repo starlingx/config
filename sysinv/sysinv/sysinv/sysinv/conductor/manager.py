@@ -392,6 +392,16 @@ class KubeAppBundleDatabase(KubeAppBundleStorageFactory):
         self.dbapi.kube_app_bundle_destroy_by_file_path(file_path)
 
 
+# Each apply restarts kube-apiserver on the controller, so an update that
+# has not taken effect is not requested again on every membership audit
+# pass (180 s). 30 minutes is well above the time an update normally
+# takes and above RUNTIME_CONFIG_APPLY_TIMEOUT_IN_SECS, so a slow apply is
+# not repeated, and it caps the restarts at two an hour per controller.
+# A controller on an older list still uses voting members only. A new
+# list is applied at once.
+KUBE_ETCD_SERVERS_RETRY_SECONDS = 1800
+
+
 class ConductorManager(service.PeriodicService):
     """Sysinv Conductor service main class."""
 
@@ -421,6 +431,8 @@ class ConductorManager(service.PeriodicService):
         self._ceph_api = ceph.CephWrapper(
             endpoint='http://localhost:{}'.format(constants.CEPH_MGR_PORT))
         self._kube = None
+        # controller uuid -> (etcd servers requested, time of the request)
+        self._kube_etcd_servers_requested = {}
         self._fernet = None
         self._inotify = None
         self._image_downloader = None
@@ -10057,6 +10069,70 @@ class ConductorManager(service.PeriodicService):
                  ', '.join(remaining))
         self.remove_fixed_etcd_members_for_rollback(context)
 
+    def _sync_kube_apiserver_etcd_servers(self, context):
+        """Point kube-apiserver at the voting etcd members only.
+
+        A learner rejects client requests. Membership also changes outside
+        this audit (controller-1 promotes the floating learner on its first
+        etcd start), so on every pass the list each unlocked controller's
+        kube-apiserver runs with is compared with the voters, and the
+        controllers that differ are updated.
+        """
+        # The conversion playbook points kube-apiserver at the loopback
+        # until controller-0 is unlocked, when its unit address comes up.
+        if cutils.is_simplex_to_duplex_migration(self.dbapi):
+            return
+
+        members = etcd.get_members()
+        if not members:
+            return
+        desired = etcd.get_voting_endpoints_from_db(
+            self.dbapi, members=members)
+
+        # Each controller has its own kube-apiserver manifest, so each is
+        # checked against what it runs. A reboot or a later config update
+        # can leave a controller with an old list after it was asked to
+        # change it. A controller still being provisioned cannot take a
+        # runtime update; it is picked up on the first pass after it can.
+        now = time.monotonic()
+        requested = self._kube_etcd_servers_requested
+        stale = []
+        for host in self.dbapi.ihost_get_by_personality(constants.CONTROLLER):
+            if (host.administrative != constants.ADMIN_UNLOCKED or
+                    not self._host_state_allows_hieradata(host)):
+                continue
+            current = etcd.get_apiserver_endpoints(host.hostname)
+            if current is None:
+                continue
+            if etcd.same_endpoints(current, desired):
+                requested.pop(host.uuid, None)
+                continue
+            # Not on every pass while an apply is pending or has failed:
+            # each apply restarts kube-apiserver.
+            last = requested.get(host.uuid)
+            if (last is not None and last[0] == desired and
+                    now - last[1] < KUBE_ETCD_SERVERS_RETRY_SECONDS):
+                continue
+            stale.append((host, current))
+        if not stale:
+            return
+
+        host_uuids = [h.uuid for h, _ in stale]
+        for host, current in stale:
+            LOG.info("Updating kube-apiserver etcd servers on %s from %s "
+                     "to %s", host.hostname, current, desired)
+            requested[host.uuid] = (desired, now)
+        personalities = [constants.CONTROLLER]
+        config_uuid = self._config_update_hosts(context, personalities,
+                                                host_uuids=host_uuids)
+        config_dict = {
+            "personalities": personalities,
+            "host_uuids": host_uuids,
+            "classes": [
+                'platform::kubernetes::master::change_apiserver_parameters'],
+        }
+        self._config_apply_runtime_manifest(context, config_uuid, config_dict)
+
     def _reconcile_etcd_learners(self):
         """Promote each etcd member that is a learner to a voting member.
 
@@ -10139,6 +10215,12 @@ class ConductorManager(service.PeriodicService):
             self._reconcile_etcd_learners()
         except Exception as e:
             LOG.warning("etcd cluster membership audit deferred: %s", e)
+
+        if state is None:
+            try:
+                self._sync_kube_apiserver_etcd_servers(context)
+            except Exception as e:
+                LOG.warning("kube-apiserver etcd servers not synced: %s", e)
 
     def _populate_app_bundle_metadata(self, tarballs_path=constants.HELM_APP_ISO_INSTALL_PATH):
         """Read metadata of all application bundles and store in the database"""
