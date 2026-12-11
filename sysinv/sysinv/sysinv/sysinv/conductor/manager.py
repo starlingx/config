@@ -24230,10 +24230,8 @@ class ConductorManager(service.PeriodicService):
                 local_yaml = YAML(typ='safe')
                 kubeadm_config = local_yaml.load(stream)
 
-            # Sanitize etcd endpoints. K8S upgrade will fail taking etcd
-            # snapshot if there are multiple endpoints. Loopback endpoints
-            # do not work multi-node on standby or worker nodes and should
-            # be removed. We expect only a single endpoint to be valid.
+            # Sanitize etcd endpoints. Loopback endpoints do not work
+            # multi-node on standby or worker nodes and should be removed.
             etcd = kubeadm_config.get('etcd', {})
             external = etcd.get('external', {})
             endpoints = external.get('endpoints', {})
@@ -24245,8 +24243,6 @@ class ConductorManager(service.PeriodicService):
                 for elem in endpoints:
                     if loopback in elem:
                         endpoints.remove(elem)
-                # keep first endpoint only
-                del endpoints[1:]
                 LOG.info('sanitized etcd endpoints %r in Kubeadm_config.' % endpoints)
 
             # FUTURE USE: keep framework, k8s version specific, uncomment as needed
