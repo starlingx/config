@@ -1252,11 +1252,12 @@ class AppOperator(object):
                     except Exception as e:
                         LOG.exception(e)
 
-                # Since we are uploading a fresh application. Ensure that
-                # charts are disabled based on metadata
+                # Set the default enabled state from the metadata, but keep
+                # an existing value (e.g. set by the user) during recovery.
                 system_overrides = db_chart.system_overrides
-                system_overrides.update({common.HELM_CHART_ATTR_ENABLED:
-                                         chart not in disabled_charts})
+                if common.HELM_CHART_ATTR_ENABLED not in system_overrides:
+                    system_overrides.update({common.HELM_CHART_ATTR_ENABLED:
+                                             chart not in disabled_charts})
 
                 try:
                     self._dbapi.helm_override_update(
