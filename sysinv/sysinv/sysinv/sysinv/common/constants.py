@@ -2591,7 +2591,10 @@ ANSIBLE_KUBE_SYSTEM_IMAGES_PLAYBOOK_ROOT = \
 KUBEADM_PATH_FORMAT_STR = "/usr/local/kubernetes/{kubeadm_ver}/stage1/usr/bin/kubeadm"
 
 # Container networking related
-KUBELET_CNI_BIN_DIR = "/var/opt/cni/bin"
+# Runtime-installed CNI plugins (calico, multus, sriov). Packaged CNI
+# plugins are installed by ostree under /usr/lib/cni.
+KUBELET_CNI_BIN_DIR = "/opt/cni/bin"
+KUBELET_CNI_LEGACY_BIN_DIR = "/var/opt/cni/bin"
 CALICO_CHAIN_INSERT_MODE = "Append"
 
 # Calico operator namespaces whose registry-local-secret must be re-synced
