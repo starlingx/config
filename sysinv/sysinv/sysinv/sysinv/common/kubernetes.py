@@ -1086,6 +1086,26 @@ def kubectl_apply(manifests_path, timeout=60):
                                           "with error: [%s]" % (manifests_path, e))
 
 
+def kubectl_merge_patch(resource, patch_path):
+    """Apply a manifest to an existing resource as a JSON merge patch
+
+    Unlike a client-side apply, fields absent from the manifest are kept.
+
+    :param: resource: <kind>/<name> of the resource to patch
+    :param: patch_path: Full path to the manifest used as the patch
+
+    :raises: Raises SysinvException upon failure
+    """
+    try:
+        cmd = ["kubectl", f"--kubeconfig={KUBERNETES_ADMIN_CONF}", "patch",
+               resource, "--type", "merge", "--patch-file", patch_path,
+               "--request-timeout=60s"]
+        utils.execute(*cmd, attempts=5, delay_on_retry=True, check_exit_code=0)
+    except Exception as e:
+        raise exception.SysinvException("Failed to merge patch kubernetes resource [%s] "
+                                        "with: [%s] error: [%s]" % (resource, patch_path, e))
+
+
 def backup_kube_static_pods(backup_path):
     """Backup manifests of control plane static pods i.e. kube-apiserver,
     kube-controller-manager, kube-scheduler to a secured location.

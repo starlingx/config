@@ -2017,6 +2017,40 @@ class TestKubeOperator(base.TestCase):
         mock_utils_execute.assert_called_once_with(
             *cmd, attempts=5, delay_on_retry=True, check_exit_code=0)
 
+    def test_kubectl_merge_patch_success(self):
+        """Test kubectl merge patch successful execution
+        """
+        fake_resource = "installations.operator.tigera.io/default"
+        fake_manifest = "fake manifest"
+        cmd = ["kubectl", f"--kubeconfig={kube.KUBERNETES_ADMIN_CONF}", "patch",
+               fake_resource, "--type", "merge", "--patch-file", fake_manifest,
+               "--request-timeout=60s"]
+
+        mock_utils_execute = mock.MagicMock()
+        p = mock.patch('sysinv.common.utils.execute', mock_utils_execute)
+        p.start()
+        self.addCleanup(p.stop)
+
+        kube.kubectl_merge_patch(fake_resource, fake_manifest)
+
+        mock_utils_execute.assert_called_once_with(
+            *cmd, attempts=5, delay_on_retry=True, check_exit_code=0)
+
+    def test_kubectl_merge_patch_failure(self):
+        """Test kubectl merge patch raises SysinvException on command failure
+        """
+        mock_utils_execute = mock.MagicMock(side_effect=Exception("fake error"))
+        p = mock.patch('sysinv.common.utils.execute', mock_utils_execute)
+        p.start()
+        self.addCleanup(p.stop)
+
+        ex = self.assertRaises(exception.SysinvException, kube.kubectl_merge_patch,
+                               "installations.operator.tigera.io/default", "fake manifest")
+        self.assertEqual(
+            "Failed to merge patch kubernetes resource "
+            "[installations.operator.tigera.io/default] with: [fake manifest] "
+            "error: [fake error]", str(ex))
+
     def test_kubectl_apply_success_random_invalid_string(self):
         """Test kubectl apply successful execution: random string (invalid input)
         """
