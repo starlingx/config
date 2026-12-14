@@ -5069,6 +5069,30 @@ def get_debian_release_codename():
     return None
 
 
+def read_key_value_config(path):
+    """Read a file of KEY=VALUE lines into a dict
+
+    Blank lines, lines starting with '#' and lines without '=' are skipped,
+    and one pair of single or double quotes around a value is removed.
+
+    :param path: Full path of the file
+    :returns: dict of the settings in the file
+    :raises: IOError or OSError when the file cannot be read
+    """
+    config = {}
+    with open(path, 'r') as config_file:
+        for line in config_file:
+            line = line.strip()
+            if not line or line.startswith('#') or '=' not in line:
+                continue
+            key, value = line.split('=', 1)
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in '"\'':
+                value = value[1:-1]
+            config[key.strip()] = value
+    return config
+
+
 def _validated_alarm_ids(alarm_ids, raw_value):
     """Holds a list of alarm ids to the ALARM_ID_PATTERN contract.
 

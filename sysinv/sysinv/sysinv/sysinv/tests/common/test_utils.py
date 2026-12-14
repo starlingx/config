@@ -853,3 +853,34 @@ class TestParseAlarmIgnoreList(testtools.TestCase):
         # are accepted, so a future id format does not break here
         result = utils.parse_alarm_ignore_list('1.2,1.2.3.4.5')
         self.assertEqual(result, ['1.2', '1.2.3.4.5'])
+
+
+class TestReadKeyValueConfig(base.TestCase):
+    """Tests for utils.read_key_value_config"""
+
+    def test_read_key_value_config(self):
+        content = ('# a comment\n'
+                   '\n'
+                   'ETCD_NAME=fixed-0\n'
+                   'ETCD_DATA_DIR="/opt/etcd-fixed/db/fixed-0.etcd"\n'
+                   "ETCD_PEER='https://[fd01::1]:2380'\n"
+                   'not a setting\n')
+        with mock.patch('builtins.open', mock.mock_open(read_data=content)):
+            result = utils.read_key_value_config('/fake/config')
+        self.assertEqual(
+            {'ETCD_NAME': 'fixed-0',
+             'ETCD_DATA_DIR': '/opt/etcd-fixed/db/fixed-0.etcd',
+             'ETCD_PEER': 'https://[fd01::1]:2380'}, result)
+
+    def test_read_key_value_config_strips_one_matching_pair(self):
+        content = ('A="x"\n'
+                   "B='x'\n"
+                   'C=""x""\n'
+                   'D="a\'\n'
+                   'E="\n'
+                   'F=""\n')
+        with mock.patch('builtins.open', mock.mock_open(read_data=content)):
+            result = utils.read_key_value_config('/fake/config')
+        self.assertEqual(
+            {'A': 'x', 'B': 'x', 'C': '"x"', 'D': '"a\'', 'E': '"', 'F': ''},
+            result)

@@ -11,6 +11,7 @@ Tests for the kubernetes host functions.
 import datetime
 import io
 import mock
+import os
 
 from oslo_context import context
 from sysinv.tests import base
@@ -2244,6 +2245,113 @@ class TestKubernetesOperator(base.TestCase):
 
         mock_endpoints.assert_called_once()
         mock_node_status.assert_called_once()
+
+
+class TestEtcdOperator(base.TestCase):
+    """Tests for EtcdOperator with and without a fixed etcd member."""
+
+    FIXED_CONFIG = {
+        'ETCD_DATA_DIR': '/opt/etcd-fixed/db/fixed-0.etcd/',
+        'ETCD_NAME': 'fixed-0',
+        'ETCD_INITIAL_ADVERTISE_PEER_URLS': 'https://192.168.206.2:2380',
+    }
+
+    def _operator(self, fixed_config):
+        # The operator reads the fixed member config on use, so the patch
+        # stays active for the whole test.
+        patcher = mock.patch('sysinv.common.etcd.get_fixed_member_config',
+                             return_value=fixed_config)
+        self.mock_get_fixed_member_config = patcher.start()
+        self.addCleanup(patcher.stop)
+        return kube_host.EtcdOperator()
+
+    def test_init_with_fixed_member(self):
+        operator = self._operator(self.FIXED_CONFIG)
+        self.assertEqual(etcd.ETCD_FIXED_SYSTEMD_SERVICE_NAME,
+                         operator.service_name)
+        self.assertEqual('/opt/etcd-fixed/db/fixed-0.etcd',
+                         operator._etcd_db_path)
+        self.assertEqual('/opt/etcd-fixed/db/fixed-0.etcd.bck',
+                         operator._etcd_bkp_path)
+
+    def test_init_with_legacy_etcd(self):
+        operator = self._operator(None)
+        self.assertEqual(kubernetes.KUBE_ETCD_SYSTEMD_SERVICE_NAME,
+                         operator.service_name)
+        self.assertEqual(
+            os.path.join(constants.ETCD_PATH, constants.ETCD_DIR_NAME,
+                         etcd.ETCD_DB_FILE_NAME),
+            operator._etcd_db_path)
+        self.assertEqual(
+            os.path.join(constants.ETCD_PATH, constants.ETCD_DIR_NAME,
+                         etcd.ETCD_BACKUP_FILE_NAME),
+            operator._etcd_bkp_path)
+
+    def test_fixed_member_config_created_after_init(self):
+        # Upgrade activate can create the env file while the agent runs
+        operator = self._operator(None)
+        self.assertEqual(kubernetes.KUBE_ETCD_SYSTEMD_SERVICE_NAME,
+                         operator.service_name)
+        self.mock_get_fixed_member_config.return_value = self.FIXED_CONFIG
+        self.assertEqual(etcd.ETCD_FIXED_SYSTEMD_SERVICE_NAME,
+                         operator.service_name)
+        self.assertEqual('/opt/etcd-fixed/db/fixed-0.etcd',
+                         operator._etcd_db_path)
+        self.assertEqual('/opt/etcd-fixed/db/fixed-0.etcd.bck',
+                         operator._etcd_bkp_path)
+
+    @mock.patch('sysinv.common.utils.sm_restart_service')
+    @mock.patch('sysinv.common.utils.systemctl_restart_service')
+    def test_restart_etcd_fixed_member_uses_systemctl(self, mock_systemctl,
+                                                      mock_sm):
+        operator = self._operator(self.FIXED_CONFIG)
+        operator.restart_etcd(force=True)
+        mock_systemctl.assert_called_once_with(
+            etcd.ETCD_FIXED_SYSTEMD_SERVICE_NAME)
+        mock_sm.assert_not_called()
+
+    @mock.patch('sysinv.common.utils.sm_restart_service')
+    @mock.patch('sysinv.common.utils.systemctl_restart_service')
+    def test_restart_etcd_legacy_uses_sm(self, mock_systemctl, mock_sm):
+        operator = self._operator(None)
+        operator.restart_etcd(force=True)
+        mock_sm.assert_called_once_with(
+            kubernetes.KUBE_ETCD_SYSTEMD_SERVICE_NAME)
+        mock_systemctl.assert_not_called()
+
+    @mock.patch('sysinv.common.utils.sm_restart_service')
+    @mock.patch('sysinv.common.utils.systemctl_restart_service')
+    @mock.patch('sysinv.common.utils.systemctl_is_active_service',
+                return_value=False)
+    def test_restart_etcd_skips_inactive_service_without_force(
+            self, _active, mock_systemctl, mock_sm):
+        operator = self._operator(self.FIXED_CONFIG)
+        operator.restart_etcd()
+        mock_systemctl.assert_not_called()
+        mock_sm.assert_not_called()
+
+    @mock.patch('sysinv.common.etcd.restore_etcd_snapshot')
+    @mock.patch('os.path.exists', return_value=False)
+    def test_restore_snapshot_keeps_fixed_member_identity(self, _exists,
+                                                          mock_restore):
+        operator = self._operator(self.FIXED_CONFIG)
+        operator.restore_etcd_snapshot()
+        mock_restore.assert_called_once_with(
+            etcd.ETCD_SNAPSHOT_FULL_FILE_PATH,
+            '/opt/etcd-fixed/db/fixed-0.etcd',
+            member_name='fixed-0',
+            peer_url='https://192.168.206.2:2380')
+
+    @mock.patch('sysinv.common.etcd.restore_etcd_snapshot')
+    @mock.patch('os.path.exists', return_value=False)
+    def test_restore_snapshot_legacy_has_no_member(self, _exists,
+                                                   mock_restore):
+        operator = self._operator(None)
+        operator.restore_etcd_snapshot()
+        mock_restore.assert_called_once_with(
+            etcd.ETCD_SNAPSHOT_FULL_FILE_PATH,
+            operator._etcd_db_path,
+            member_name=None, peer_url=None)
 
 
 class TestRestoreKubeletConfig(base.TestCase):

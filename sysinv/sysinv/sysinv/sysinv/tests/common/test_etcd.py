@@ -265,6 +265,78 @@ class TestEtcd(base.TestCase):
         self.assertTrue(fake_subprocess_popen.fake_kill_called)
 
 
+class TestEtcdFixedMember(base.TestCase):
+    """Tests for the fixed etcd member environment file and snapshot restore"""
+
+    def _config(self, content):
+        return mock.patch('builtins.open', mock.mock_open(read_data=content))
+
+    def test_get_fixed_member_config(self):
+        content = ('ETCD_NAME=fixed-0\n'
+                   'ETCD_DATA_DIR="/opt/etcd-fixed/db/fixed-0.etcd"\n')
+        with self._config(content) as mock_open:
+            result = etcd.get_fixed_member_config()
+        mock_open.assert_called_once_with(
+            etcd.ETCD_FIXED_CONFIG_FILE_PATH, 'r')
+        self.assertEqual('/opt/etcd-fixed/db/fixed-0.etcd',
+                         result['ETCD_DATA_DIR'])
+        self.assertEqual('fixed-0', result['ETCD_NAME'])
+
+    def test_get_fixed_member_config_file_absent(self):
+        with mock.patch('builtins.open', side_effect=FileNotFoundError()):
+            self.assertIsNone(etcd.get_fixed_member_config())
+
+    def test_get_fixed_member_config_without_data_dir(self):
+        with self._config('# only a comment\nETCD_NAME=fixed-0\n'):
+            self.assertIsNone(etcd.get_fixed_member_config())
+
+    def _restore(self, use_etcdutl, **kwargs):
+        with mock.patch('sysinv.common.etcd._use_etcdutl_for_restore',
+                        return_value=use_etcdutl), \
+                mock.patch('sysinv.common.etcd.get_cluster_information',
+                           return_value=FAKE_ETCD_CLUSTER), \
+                mock.patch('os.path.exists', return_value=True), \
+                mock.patch('sysinv.common.utils.execute') as mock_execute:
+            etcd.restore_etcd_snapshot('/fake/snap', '/fake/db/data', **kwargs)
+        return list(mock_execute.call_args[0])
+
+    def test_restore_snapshot_etcdutl_with_member(self):
+        command = self._restore(True, member_name='fixed-0',
+                                peer_url='https://192.168.206.2:2380')
+        self.assertEqual(
+            ['etcdutl', 'snapshot', 'restore', '/fake/snap',
+             '--data-dir', '/fake/db/data',
+             '--name', 'fixed-0',
+             '--initial-cluster', 'fixed-0=https://192.168.206.2:2380',
+             '--initial-advertise-peer-urls', 'https://192.168.206.2:2380'],
+            command)
+
+    def test_restore_snapshot_etcdctl_with_member(self):
+        command = self._restore(False, member_name='fixed-0',
+                                peer_url='https://192.168.206.2:2380')
+        self.assertEqual('etcdctl', command[0])
+        self.assertEqual(
+            ['--data-dir', '/fake/db/data',
+             '--name', 'fixed-0',
+             '--initial-cluster', 'fixed-0=https://192.168.206.2:2380',
+             '--initial-advertise-peer-urls', 'https://192.168.206.2:2380'],
+            command[-8:])
+
+    def test_restore_snapshot_without_member(self):
+        for use_etcdutl in (True, False):
+            command = self._restore(use_etcdutl)
+            self.assertEqual(['--data-dir', '/fake/db/data'], command[-2:])
+            self.assertNotIn('--name', command)
+            self.assertNotIn('--initial-cluster', command)
+
+    def test_restore_snapshot_needs_both_name_and_peer_url(self):
+        for kwargs in ({'member_name': 'fixed-0'},
+                       {'peer_url': 'https://192.168.206.2:2380'}):
+            command = self._restore(True, **kwargs)
+            self.assertEqual(['--data-dir', '/fake/db/data'], command[-2:])
+            self.assertNotIn('--name', command)
+
+
 class TestEtcdClusterHealth(base.TestCase):
     """Tests for the cluster health accounting used by the health audit.
 
