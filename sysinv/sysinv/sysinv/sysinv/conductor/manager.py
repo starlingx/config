@@ -14440,12 +14440,12 @@ class ConductorManager(service.PeriodicService):
             personalities = None
         elif service == constants.SERVICE_TYPE_KUBERNETES:
             reboot = True
-            # kube apiserver service parameters can be applied without a reboot
-            if section == constants.SERVICE_PARAM_SECTION_KUBERNETES_APISERVER:
-                reboot = False
-            # kube volumes service parameters are applied at runtime via
+            # kubernetes service parameters are applied at runtime via
             # change_apiserver_parameters and do not require a reboot
             if section in [
+                    constants.SERVICE_PARAM_SECTION_KUBERNETES_APISERVER,
+                    constants.SERVICE_PARAM_SECTION_KUBERNETES_CONTROLLER_MANAGER,
+                    constants.SERVICE_PARAM_SECTION_KUBERNETES_SCHEDULER,
                     constants.SERVICE_PARAM_SECTION_KUBERNETES_APISERVER_VOLUMES,
                     constants.SERVICE_PARAM_SECTION_KUBERNETES_CONTROLLER_MANAGER_VOLUMES,
                     constants.SERVICE_PARAM_SECTION_KUBERNETES_SCHEDULER_VOLUMES]:
@@ -14467,8 +14467,7 @@ class ConductorManager(service.PeriodicService):
                 reboot = False
             if section in [constants.SERVICE_PARAM_SECTION_KUBERNETES_SCHEDULER,
                            constants.SERVICE_PARAM_SECTION_KUBERNETES_CONTROLLER_MANAGER]:
-                # Do not update target config for hosts
-                personalities = None
+                personalities = [constants.CONTROLLER]
         elif service == constants.SERVICE_TYPE_PLATFORM:
             if section == constants.SERVICE_PARAM_SECTION_PLATFORM_SYSCTL:
                 personalities = [constants.CONTROLLER,
