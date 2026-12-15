@@ -767,3 +767,140 @@ class EtcdEndpointResolutionTestCase(base.TestCase):
             self.assertFalse(etcd.member_exists('controller'))
             self.assertTrue(etcd.member_exists(
                 'controller', peer_url='https://192.168.206.1:2380'))
+
+
+class TestEtcdVotingEndpoints(base.TestCase):
+    """Tests for the voter-only endpoint list kube-apiserver uses.
+
+    Covers:
+      - a learner and an unregistered member are left out
+      - IPv6 URLs match whatever form etcd reports them in
+      - an unreadable membership returns every endpoint
+      - a passed member list is used instead of reading it again
+    """
+
+    FIXED_0 = 'https://192.168.206.2:2379'
+    FIXED_1 = 'https://192.168.206.3:2379'
+    FLOATING = 'https://192.168.206.1:2379'
+
+    @staticmethod
+    def _member(name, url, is_learner=False):
+        return {'name': name, 'clientURLs': [url], 'isLearner': is_learner}
+
+    def setUp(self):
+        super(TestEtcdVotingEndpoints, self).setUp()
+        p = mock.patch.object(
+            etcd, 'get_cluster_endpoints_from_db',
+            return_value=[self.FIXED_0, self.FIXED_1, self.FLOATING])
+        self.mock_endpoints = p.start()
+        self.addCleanup(p.stop)
+
+    @mock.patch.object(etcd, 'get_members')
+    def test_a_learner_and_an_unregistered_member_are_left_out(
+            self, mock_members):
+        # A fresh install before controller-1 joins: fixed-1 is not
+        # registered and the floating member is held as a learner.
+        mock_members.return_value = [
+            self._member('fixed-0', self.FIXED_0),
+            self._member('controller', self.FLOATING, is_learner=True)]
+
+        self.assertEqual([self.FIXED_0],
+                         etcd.get_voting_endpoints_from_db(mock.Mock()))
+
+    @mock.patch.object(etcd, 'get_members')
+    def test_every_voter_is_kept_in_order(self, mock_members):
+        mock_members.return_value = [
+            self._member('controller', self.FLOATING),
+            self._member('fixed-1', self.FIXED_1),
+            self._member('fixed-0', self.FIXED_0)]
+
+        self.assertEqual([self.FIXED_0, self.FIXED_1, self.FLOATING],
+                         etcd.get_voting_endpoints_from_db(mock.Mock()))
+
+    @mock.patch.object(etcd, 'get_members')
+    def test_ipv6_urls_match_in_any_form(self, mock_members):
+        self.mock_endpoints.return_value = [
+            'https://[fd02::2]:2379', 'https://[fd02::1]:2379']
+        mock_members.return_value = [
+            self._member('fixed-0', 'https://[fd02:0:0::2]:2379'),
+            self._member('controller', 'https://[FD02::1]:2379',
+                         is_learner=True)]
+
+        self.assertEqual(['https://[fd02::2]:2379'],
+                         etcd.get_voting_endpoints_from_db(mock.Mock()))
+
+    @mock.patch.object(etcd, 'get_members', return_value=[])
+    def test_unreadable_membership_returns_every_endpoint(
+            self, mock_members):
+        self.assertEqual([self.FIXED_0, self.FIXED_1, self.FLOATING],
+                         etcd.get_voting_endpoints_from_db(mock.Mock()))
+
+    @mock.patch.object(etcd, 'get_members')
+    def test_no_matching_voter_returns_every_endpoint(self, mock_members):
+        mock_members.return_value = [
+            self._member('other', 'https://10.0.0.9:2379')]
+
+        self.assertEqual([self.FIXED_0, self.FIXED_1, self.FLOATING],
+                         etcd.get_voting_endpoints_from_db(mock.Mock()))
+
+    @mock.patch.object(etcd, 'get_members')
+    def test_a_passed_member_list_is_used(self, mock_members):
+        members = [self._member('fixed-0', self.FIXED_0)]
+
+        self.assertEqual(
+            [self.FIXED_0],
+            etcd.get_voting_endpoints_from_db(mock.Mock(), members=members))
+        mock_members.assert_not_called()
+
+
+class TestEtcdSameEndpoints(base.TestCase):
+    """Tests for comparing endpoint lists: order and IPv6 form ignored."""
+
+    def test_order_and_address_form_are_ignored(self):
+        self.assertTrue(etcd.same_endpoints(
+            ['https://[fd01::2]:2379', 'https://[fd01::1]:2379'],
+            ['https://[fd01:0::1]:2379', 'https://[fd01::2]:2379']))
+
+    def test_a_different_server_is_not_the_same(self):
+        self.assertFalse(etcd.same_endpoints(
+            ['https://192.168.206.2:2379'],
+            ['https://192.168.206.2:2379', 'https://192.168.206.1:2379']))
+
+
+class TestEtcdApiserverEndpoints(base.TestCase):
+    """Tests for reading the etcd servers a kube-apiserver runs with.
+
+    Covers:
+      - the list is read from that controller's kube-apiserver pod
+      - a missing pod, a pod without the option, or an API error is None
+    """
+
+    def _pod(self, *args):
+        pod = mock.Mock()
+        pod.spec.containers = [mock.Mock(command=['kube-apiserver'] +
+                                         list(args))]
+        return pod
+
+    @mock.patch('sysinv.common.kubernetes.KubeOperator.kube_get_pod')
+    def test_the_list_is_read_from_the_pod(self, mock_get):
+        mock_get.return_value = self._pod(
+            '--advertise-address=192.168.206.3',
+            '--etcd-servers=https://192.168.206.2:2379,'
+            'https://192.168.206.1:2379')
+
+        self.assertEqual(
+            ['https://192.168.206.2:2379', 'https://192.168.206.1:2379'],
+            etcd.get_apiserver_endpoints('controller-1'))
+        mock_get.assert_called_once_with('kube-apiserver-controller-1',
+                                         'kube-system')
+
+    @mock.patch('sysinv.common.kubernetes.KubeOperator.kube_get_pod')
+    def test_an_unreadable_list_is_none(self, mock_get):
+        mock_get.return_value = None
+        self.assertIsNone(etcd.get_apiserver_endpoints('controller-0'))
+
+        mock_get.return_value = self._pod('--secure-port=6443')
+        self.assertIsNone(etcd.get_apiserver_endpoints('controller-0'))
+
+        mock_get.side_effect = Exception('apiserver unavailable')
+        self.assertIsNone(etcd.get_apiserver_endpoints('controller-0'))

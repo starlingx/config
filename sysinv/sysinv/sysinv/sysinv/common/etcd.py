@@ -9,6 +9,7 @@
 
 """ System Inventory Etcd Utilities and helper functions."""
 
+import ipaddress
 import json
 import os
 import re
@@ -18,6 +19,7 @@ import time
 
 from distutils.version import LooseVersion
 from oslo_log import log
+from urllib.parse import urlparse
 
 from sysinv.common import constants
 from sysinv.common import exception
@@ -197,6 +199,72 @@ def get_cluster_endpoints_from_db(dbapi, port=ETCD_SERVICE_PORT):
         "https://%s:%s" % (utils.format_url_address(address), port)
         for address in addresses
     ]
+
+
+def _url_key(url):
+    """Return (address, port) of a URL, with IPv6 in canonical form."""
+    parsed = urlparse(url)
+    host = parsed.hostname or ''
+    try:
+        host = str(ipaddress.ip_address(host))
+    except ValueError:
+        pass
+    return host, parsed.port
+
+
+def same_endpoints(first, second):
+    """Return True when two endpoint URL lists name the same servers."""
+    return set(map(_url_key, first)) == set(map(_url_key, second))
+
+
+def get_voting_endpoints_from_db(dbapi, port=ETCD_SERVICE_PORT, members=None):
+    """Return the endpoints of get_cluster_endpoints_from_db() that vote.
+
+    A learner rejects client requests, so it is left out until it has
+    been promoted. When membership cannot be read, or no endpoint is a
+    voter, every endpoint is returned so the list is never empty.
+
+    :param dbapi: the database api reference used to resolve addresses.
+    :param port: etcd client service port.
+    :param members: member list from get_members(), read when not given.
+    :returns: list of ``https://<addr>:<port>`` endpoint URLs.
+    """
+    endpoints = get_cluster_endpoints_from_db(dbapi, port)
+    if members is None:
+        members = get_members()
+    voting = set(_url_key(url)
+                 for member in members if is_voting_member(member)
+                 for url in member.get('clientURLs', []))
+    selected = [ep for ep in endpoints if _url_key(ep) in voting]
+    if not selected:
+        LOG.warning("No voting etcd member matches %s, using all of them",
+                    endpoints)
+        return endpoints
+    return selected
+
+
+def get_apiserver_endpoints(hostname):
+    """Return the etcd servers a controller's kube-apiserver runs with.
+
+    Read from the kube-apiserver mirror pod of that controller, which
+    follows its static pod manifest. Each controller has its own manifest,
+    so the shared kubeadm-config list does not show what a given
+    controller runs.
+
+    :param hostname: controller hostname.
+    :returns: list of endpoint URLs, or None when the pod cannot be read.
+    """
+    try:
+        pod = kubernetes.KubeOperator().kube_get_pod(
+            'kube-apiserver-%s' % hostname, kubernetes.NAMESPACE_KUBE_SYSTEM)
+        command = pod.spec.containers[0].command if pod else None
+    except Exception as e:
+        LOG.warning("Cannot read kube-apiserver pod of %s: %s", hostname, e)
+        return None
+    for arg in command or []:
+        if arg.startswith('--etcd-servers='):
+            return arg.split('=', 1)[1].split(',')
+    return None
 
 
 def get_etcd_version_from_symlink():

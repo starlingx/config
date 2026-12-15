@@ -671,3 +671,46 @@ class RetryOnTokenTestCase(base.PuppetTestCaseMixin, dbbase.BaseHostTestCase):
         from sysinv.puppet.kubernetes import TimeoutExpired as KubeTimeoutExpired
         from subprocess import TimeoutExpired as StdTimeoutExpired
         self.assertIs(KubeTimeoutExpired, StdTimeoutExpired)
+
+
+class EtcdEndpointsHieradataTestCase(base.PuppetTestCaseMixin,
+                                     dbbase.BaseHostTestCase):
+    """The kube-apiserver etcd servers written to hieradata.
+
+    Covers:
+      - a duplex system lists only the voting members
+      - a simplex system keeps the endpoint from kubeadm-config
+    """
+
+    CLUSTER = {'caFile': 'ca', 'certFile': 'cert', 'keyFile': 'key',
+               'endpoints': ['https://192.168.206.1:2379']}
+    VOTERS = ['https://192.168.206.2:2379']
+
+    def setUp(self):
+        super(EtcdEndpointsHieradataTestCase, self).setUp()
+        self.host = self._create_test_host(constants.CONTROLLER)
+        self._update_context()
+
+    @puppet.puppet_context
+    def _update_context(self):
+        self.context = {}
+
+    def _endpoints(self):
+        with mock.patch('sysinv.common.etcd.get_cluster_information',
+                        return_value=dict(self.CLUSTER)), \
+                mock.patch('sysinv.common.etcd.get_voting_endpoints_from_db',
+                           return_value=self.VOTERS) as voting:
+            config = self.operator.kubernetes._get_etcd_config(self.host)
+        return config['platform::kubernetes::params::etcd_endpoints'], voting
+
+    def test_duplex_lists_only_voting_members(self):
+        endpoints, voting = self._endpoints()
+        self.assertEqual('https://192.168.206.2:2379', endpoints)
+        voting.assert_called_once()
+
+    def test_simplex_keeps_the_kubeadm_config_endpoint(self):
+        self._set_system_mode(constants.SYSTEM_MODE_SIMPLEX)
+        self._update_context()
+        endpoints, voting = self._endpoints()
+        self.assertEqual('https://192.168.206.1:2379', endpoints)
+        voting.assert_not_called()
