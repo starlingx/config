@@ -53,6 +53,19 @@ RETVAL=0
 PATH=/sbin:/usr/sbin:/bin:/usr/bin:/usr/local/bin
 export PATH
 
+normalize_log_format()
+{
+    # A sysinv.conf.default migrated from an older release may still use
+    # %(tenant)s in logging_context_format_string. The current oslo.context
+    # does not provide 'tenant', so every log call with a request context
+    # raises and the agent's periodic tasks (inventory audit) stop.
+    # %(project)s is provided by both older and current oslo.context.
+    if grep -q '^logging_context_format_string=.*%(tenant)s' ${SYSINV_CONF_FILE} ; then
+        sed -i '/^logging_context_format_string=/s/%(tenant)s/%(project)s/' ${SYSINV_CONF_FILE}
+        logger "$0: Info: replaced %(tenant)s with %(project)s in ${SYSINV_CONF_FILE}"
+    fi
+}
+
 mount_and_copy_config_file()
 {
     echo "Mount /opt/platform"
@@ -72,6 +85,7 @@ mount_and_copy_config_file()
         else
             # Reset zeromq bind ip to localhost
             sed -i '/^rpc_zeromq_bind_ip/s/=.*$/=::/' ${SYSINV_CONF_FILE}
+            normalize_log_format
         fi
         timeout 5s umount /mnt/sysinv
         rmdir /mnt/sysinv
@@ -101,6 +115,12 @@ case "$1" in
 
         if [ -f ${SYSINV_CONF_FILE} ] ; then
             logger "$0: ${SYSINV_CONF_FILE} already exists"
+            # On non-controller hosts the file may be a stale copy of
+            # sysinv.conf.default from an earlier boot (controllers get it
+            # from puppet).
+            if [ "${NODETYPE}" != "controller" ] ; then
+                normalize_log_format
+            fi
             RETVAL=0
         else
             # Avoid self-mount due to potential nfs issues
@@ -142,6 +162,7 @@ case "$1" in
                     else
                         # Reset zeromq bind ip to localhost
                         sed -i '/^rpc_zeromq_bind_ip/s/=.*$/=::/' ${SYSINV_CONF_FILE}
+                        normalize_log_format
                         CONF_COPIED=1
                     fi
                 fi
