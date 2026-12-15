@@ -1464,7 +1464,8 @@ class AppOperator(object):
             LOG.error(e)
             raise
 
-    def _get_list_of_charts(self, app, include_disabled=False):
+    def _get_list_of_charts(self, app, include_disabled=False,
+                            filter_inactive_app=True):
         """Get the charts information from the manifest directory
 
         The following chart data for each chart in the manifest file
@@ -1477,6 +1478,11 @@ class AppOperator(object):
 
          :param app: application
          :param include_disabled: boolean value to add disabled charts on function return
+         :param filter_inactive_app: when True, return no charts if the app is
+                                     inactive. Set to False during an update,
+                                     where the from_app is set to inactive
+                                     before the update starts but its manifest
+                                     is still on disk.
 
          :return: Array with chart object for each chart present in the application
          """
@@ -1496,7 +1502,8 @@ class AppOperator(object):
 
         try:
             db_app = self._dbapi.kube_app_get_by_id(app.id)
-            if db_app.status == constants.APP_INACTIVE_STATE:
+            if (db_app.status == constants.APP_INACTIVE_STATE and
+                    filter_inactive_app):
                 return charts
         except exception.KubeAppByIdNotFound:
             return charts
@@ -3449,7 +3456,9 @@ class AppOperator(object):
         helm_repos = cutils.filter_helm_repositories(resources_list)
         helm_utils.call_fluxcd_repository_reconciliation(helm_repos)
 
-        from_app_charts = self._get_list_of_charts(from_app)
+        # from_app is already inactive at this point (set before the update
+        # starts), so ignore the inactive filter to get its charts.
+        from_app_charts = self._get_list_of_charts(from_app, filter_inactive_app=False)
         for chart in from_app_charts:
             self._kube.patch_custom_resource(
                 constants.FLUXCD_CRD_HELM_REL_GROUP,
@@ -3473,7 +3482,7 @@ class AppOperator(object):
         LOG.info("Deleting HelmCharts for %s (%s)." %
                  (from_app.name, from_app.version))
 
-        from_app_charts = self._get_list_of_charts(from_app)
+        from_app_charts = self._get_list_of_charts(from_app, filter_inactive_app=False)
         for chart in from_app_charts:
             self._kube.delete_custom_resource(
                 constants.FLUXCD_CRD_HELM_CHART_GROUP,
@@ -3513,7 +3522,7 @@ class AppOperator(object):
                  (from_app.name, from_app.version))
 
         try:
-            from_app_charts = self._get_list_of_charts(from_app)
+            from_app_charts = self._get_list_of_charts(from_app, filter_inactive_app=False)
             for chart in from_app_charts:
                 self._kube.patch_custom_resource(
                     constants.FLUXCD_CRD_HELM_REL_GROUP,

@@ -10,7 +10,9 @@
 """Test class for Sysinv kube_app AppOperator."""
 
 import fixtures
+import os
 import re
+import yaml
 
 from unittest import mock
 
@@ -699,3 +701,209 @@ class AppOperatorLifecycleHookTestCase(base.DbTestCase):
         self.assertEqual(execution_ids[0], execution_ids[1])
         self.assertEqual(execution_ids[2], execution_ids[3])
         self.assertNotEqual(execution_ids[0], execution_ids[2])
+
+
+class GetListOfChartsFilterInactiveAppTestCase(base.DbTestCase):
+    """_get_list_of_charts() filter_inactive_app handling.
+
+    During an app update the from_app is set to inactive before
+    perform_app_update() runs. The suspend, cleanup and resume helpers must
+    still get its charts, while every other caller keeps the inactive filter.
+    """
+
+    APP_NAME = 'test-chart-app'
+    APP_VERSION = '1.0-1'
+    NAMESPACE = 'kube-system'
+    METADATA_NAME = 'test-chart'
+    CHART_LABEL = 'test-chart-label'
+    CHART_VERSION = '1.0.0'
+    RELEASE = 'test-release'
+    REPO_URL = 'http://controller:8080/helm_charts/stx-platform'
+    REPO_NAME = 'stx-platform'
+
+    def setUp(self):
+        super(GetListOfChartsFilterInactiveAppTestCase, self).setUp()
+        self.service = manager.ConductorManager('test-host', 'test-topic')
+        self.helm_operator = helm.HelmOperator(dbapi.get_instance())
+        self.app_operator = kube_app.AppOperator(dbapi.get_instance(),
+                                                 self.helm_operator,
+                                                 self.service.apps_metadata)
+        self.dbapi = dbapi.get_instance()
+        self.temp_dir = self.useFixture(fixtures.TempDir())
+
+        # Keep the synced FluxCD manifest under a temp dir.
+        self.useFixture(fixtures.MonkeyPatch(
+            'sysinv.common.constants.APP_FLUXCD_DATA_PATH',
+            self.temp_dir.path))
+
+        # Not a system app, so is_chart_enabled() is not consulted.
+        self.useFixture(fixtures.MockPatchObject(
+            kube_app.AppOperator.Application, 'system_app',
+            new_callable=mock.PropertyMock, return_value=False))
+
+        self.useFixture(fixtures.MockPatchObject(
+            kube_app.helm_utils, 'extract_repository_info',
+            return_value={'url': self.REPO_URL,
+                          'name': self.REPO_NAME,
+                          'path': self.temp_dir.path}))
+        self.useFixture(fixtures.MockPatchObject(
+            kube_app.helm_utils, 'get_chart_tarball_path',
+            return_value='/fake/test-chart-label-1.0.0.tgz'))
+        self.useFixture(fixtures.MockPatchObject(
+            kube_app.helm_utils, 'call_fluxcd_repository_reconciliation'))
+
+        helmrelease = self._helmrelease()
+        self.m_kustomize = self.useFixture(fixtures.MockPatchObject(
+            kube_app.cutils, 'get_resources_list_via_kubectl_kustomize',
+            return_value=[helmrelease])).mock
+
+        self.m_kube = self.useFixture(fixtures.MockPatchObject(
+            self.app_operator, '_kube')).mock
+        self.m_kube.get_helmcharts_info.return_value = {}
+
+    def _helmrelease(self):
+        return {
+            'apiVersion': 'helm.toolkit.fluxcd.io/v2',
+            'kind': 'HelmRelease',
+            'metadata': {'name': self.METADATA_NAME,
+                         'namespace': self.NAMESPACE},
+            'spec': {
+                'releaseName': self.RELEASE,
+                'chart': {'spec': {'chart': self.CHART_LABEL,
+                                   'version': self.CHART_VERSION}},
+            },
+        }
+
+    def _write_manifest(self, app):
+        manifest = app.sync_fluxcd_manifest
+        chart_dir = os.path.join(manifest, self.METADATA_NAME)
+        base_dir = os.path.join(manifest, 'base')
+        os.makedirs(chart_dir)
+        os.makedirs(base_dir)
+
+        files = {
+            os.path.join(manifest, constants.APP_ROOT_KUSTOMIZE_FILE):
+                {'resources': ['base', self.METADATA_NAME]},
+            os.path.join(base_dir, 'helmrepository.yaml'):
+                {'kind': 'HelmRepository',
+                 'metadata': {'name': self.REPO_NAME},
+                 'spec': {'url': self.REPO_URL}},
+            os.path.join(chart_dir, 'kustomization.yaml'):
+                {'resources': ['helmrelease.yaml']},
+            os.path.join(chart_dir, 'helmrelease.yaml'):
+                self._helmrelease(),
+        }
+        for path, content in files.items():
+            with open(path, 'w') as f:
+                yaml.safe_dump(content, f)
+
+    def _make_app(self, status):
+        db_app = dbutils.create_test_app(name=self.APP_NAME,
+                                         app_version=self.APP_VERSION,
+                                         status=status)
+        app = kube_app.AppOperator.Application(db_app)
+        self._write_manifest(app)
+        return app
+
+    def _assert_single_chart(self, charts):
+        self.assertEqual(1, len(charts))
+        chart = charts[0]
+        self.assertEqual(self.METADATA_NAME, chart.metadata_name)
+        self.assertEqual(self.METADATA_NAME, chart.name)
+        self.assertEqual(self.NAMESPACE, chart.namespace)
+        self.assertEqual(self.RELEASE, chart.release)
+        self.assertEqual(self.CHART_LABEL, chart.chart_label)
+        self.assertEqual(self.CHART_VERSION, chart.chart_version)
+
+    def test_inactive_app_filtered_by_default(self):
+        app = self._make_app(constants.APP_INACTIVE_STATE)
+
+        charts = self.app_operator._get_list_of_charts(app)
+
+        self.assertEqual([], charts)
+        self.m_kustomize.assert_not_called()
+
+    def test_inactive_app_filtered_when_filter_inactive_app_true(self):
+        app = self._make_app(constants.APP_INACTIVE_STATE)
+
+        charts = self.app_operator._get_list_of_charts(
+            app, filter_inactive_app=True)
+
+        self.assertEqual([], charts)
+        self.m_kustomize.assert_not_called()
+
+    def test_inactive_app_returns_charts_when_filter_inactive_app_false(self):
+        app = self._make_app(constants.APP_INACTIVE_STATE)
+
+        charts = self.app_operator._get_list_of_charts(
+            app, filter_inactive_app=False)
+
+        self._assert_single_chart(charts)
+
+    def test_applied_app_returns_charts_by_default(self):
+        app = self._make_app(constants.APP_APPLY_SUCCESS)
+
+        charts = self.app_operator._get_list_of_charts(app)
+
+        self._assert_single_chart(charts)
+
+    def test_applied_app_returns_charts_when_filter_inactive_app_false(self):
+        app = self._make_app(constants.APP_APPLY_SUCCESS)
+
+        charts = self.app_operator._get_list_of_charts(
+            app, filter_inactive_app=False)
+
+        self._assert_single_chart(charts)
+
+    def test_deleted_app_returns_no_charts_when_filter_inactive_app_false(self):
+        """An app missing from the DB still returns no charts, so the
+        parallel update/delete race handling is kept.
+        """
+        app = self._make_app(constants.APP_INACTIVE_STATE)
+        self.dbapi.kube_app_destroy(self.APP_NAME,
+                                    version=self.APP_VERSION,
+                                    inactive=True)
+
+        charts = self.app_operator._get_list_of_charts(
+            app, filter_inactive_app=False)
+
+        self.assertEqual([], charts)
+        self.m_kustomize.assert_not_called()
+
+    def test_suspend_helm_releases_patches_inactive_from_app(self):
+        from_app = self._make_app(constants.APP_INACTIVE_STATE)
+
+        self.app_operator._suspend_helm_releases(from_app)
+
+        self.m_kube.patch_custom_resource.assert_called_once_with(
+            constants.FLUXCD_CRD_HELM_REL_GROUP,
+            constants.FLUXCD_CRD_HELM_REL_VERSION,
+            self.NAMESPACE,
+            constants.FLUXCD_CRD_HELM_REL_PLURAL,
+            self.METADATA_NAME,
+            {'spec': {'suspend': True}})
+
+    def test_cleanup_helm_charts_deletes_inactive_from_app_charts(self):
+        from_app = self._make_app(constants.APP_INACTIVE_STATE)
+
+        self.app_operator._cleanup_helm_charts(from_app)
+
+        self.m_kube.delete_custom_resource.assert_called_once_with(
+            constants.FLUXCD_CRD_HELM_CHART_GROUP,
+            constants.FLUXCD_CRD_HELM_REPO_VERSION,
+            self.NAMESPACE,
+            constants.FLUXCD_CRD_HELM_CHART_PLURAL,
+            '%s-%s' % (self.NAMESPACE, self.METADATA_NAME))
+
+    def test_resume_helm_releases_patches_inactive_from_app(self):
+        from_app = self._make_app(constants.APP_INACTIVE_STATE)
+
+        self.app_operator._resume_helm_releases(from_app)
+
+        self.m_kube.patch_custom_resource.assert_called_once_with(
+            constants.FLUXCD_CRD_HELM_REL_GROUP,
+            constants.FLUXCD_CRD_HELM_REL_VERSION,
+            self.NAMESPACE,
+            constants.FLUXCD_CRD_HELM_REL_PLURAL,
+            self.METADATA_NAME,
+            {'spec': {'suspend': False}})
