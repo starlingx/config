@@ -1250,6 +1250,20 @@ class KubeControllerOperator(KubeHostOperator):
                             if k8s_health:
                                 LOG.info("All control plane pods are back, up and running")
                                 success = True
+
+                                # The floating member shares the etcd binary.
+                                floating = kubernetes.KUBE_ETCD_SYSTEMD_SERVICE_NAME
+                                if (service != floating and
+                                        utils.systemctl_is_active_service(floating)):
+                                    utils.sm_restart_service(floating)
+                                    if not (utils.systemctl_wait_is_active_service(
+                                                floating, timeout=30) and
+                                            kubernetes.k8s_wait_for_endpoints_health(
+                                                quiet=True)):
+                                        LOG.error("Floating etcd not healthy after "
+                                                  "upgrade to %s" % (to_etcd_version))
+                                        success = False
+                                        break
                             else:
                                 LOG.error("Kubernetes control plane pods not back after "
                                           "etcd upgrade procedure.")

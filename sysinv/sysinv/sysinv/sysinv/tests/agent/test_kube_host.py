@@ -2246,6 +2246,78 @@ class TestKubernetesOperator(base.TestCase):
         mock_endpoints.assert_called_once()
         mock_node_status.assert_called_once()
 
+    def _mock_upgrade_etcd(self, fixed_member, active, wait_active):
+        """Mock upgrade_etcd() steps 3.5.26 -> 3.6.9 -> 3.7.3.
+
+        :param active: service name -> systemctl_is_active_service() result
+        :param wait_active: service name -> systemctl_wait_is_active_service()
+        :returns: (upgrade_etcd_binary mock, sm_restart_service mock)
+        """
+        etcd_operator = self.kube_controller_operator._etcd_operator
+        patches = [
+            mock.patch.object(etcd_operator, 'get_installed_etcd_versions',
+                              return_value=['3.5.26', '3.6.9', '3.7.3']),
+            mock.patch.object(etcd_operator, 'get_etcd_version_from_symlink',
+                              return_value='3.5.26'),
+            mock.patch('sysinv.common.etcd.get_fixed_member_config',
+                       return_value={'ETCD_DATA_DIR': '/fake'}
+                       if fixed_member else None),
+            mock.patch('sysinv.common.utils.systemctl_is_active_service',
+                       side_effect=lambda service: active[service]),
+            mock.patch('sysinv.common.utils.systemctl_wait_is_active_service',
+                       side_effect=lambda service, timeout: wait_active[service]),
+            mock.patch('sysinv.common.kubernetes.k8s_wait_for_endpoints_health',
+                       return_value=True),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        p = mock.patch.object(etcd_operator, 'upgrade_etcd_binary')
+        mock_binary = p.start()
+        self.addCleanup(p.stop)
+        p = mock.patch('sysinv.common.utils.sm_restart_service')
+        mock_sm = p.start()
+        self.addCleanup(p.stop)
+        return mock_binary, mock_sm
+
+    def test_upgrade_etcd_restarts_floating_each_step(self):
+        floating = kubernetes.KUBE_ETCD_SYSTEMD_SERVICE_NAME
+        fixed = etcd.ETCD_FIXED_SYSTEMD_SERVICE_NAME
+        mock_binary, mock_sm = self._mock_upgrade_etcd(
+            True, {fixed: True, floating: True}, {fixed: True, floating: True})
+        self.assertTrue(self.kube_controller_operator.upgrade_etcd('3.7.3'))
+        self.assertEqual([mock.call('3.6.9'), mock.call('3.7.3')],
+                         mock_binary.call_args_list)
+        self.assertEqual([mock.call(floating)] * 2, mock_sm.call_args_list)
+
+    def test_upgrade_etcd_floating_inactive_not_restarted(self):
+        # standby controller or AIO-SX: no floating member runs here
+        floating = kubernetes.KUBE_ETCD_SYSTEMD_SERVICE_NAME
+        fixed = etcd.ETCD_FIXED_SYSTEMD_SERVICE_NAME
+        mock_binary, mock_sm = self._mock_upgrade_etcd(
+            True, {fixed: True, floating: False}, {fixed: True, floating: False})
+        self.assertTrue(self.kube_controller_operator.upgrade_etcd('3.7.3'))
+        self.assertEqual(2, mock_binary.call_count)
+        mock_sm.assert_not_called()
+
+    def test_upgrade_etcd_legacy_etcd_not_restarted_twice(self):
+        # without a fixed member, each step already restarts 'etcd'
+        floating = kubernetes.KUBE_ETCD_SYSTEMD_SERVICE_NAME
+        mock_binary, mock_sm = self._mock_upgrade_etcd(
+            False, {floating: True}, {floating: True})
+        self.assertTrue(self.kube_controller_operator.upgrade_etcd('3.7.3'))
+        self.assertEqual(2, mock_binary.call_count)
+        mock_sm.assert_not_called()
+
+    def test_upgrade_etcd_floating_not_active_stops(self):
+        floating = kubernetes.KUBE_ETCD_SYSTEMD_SERVICE_NAME
+        fixed = etcd.ETCD_FIXED_SYSTEMD_SERVICE_NAME
+        mock_binary, mock_sm = self._mock_upgrade_etcd(
+            True, {fixed: True, floating: True}, {fixed: True, floating: False})
+        self.assertFalse(self.kube_controller_operator.upgrade_etcd('3.7.3'))
+        mock_binary.assert_called_once_with('3.6.9')
+        mock_sm.assert_called_once_with(floating)
+
 
 class TestEtcdOperator(base.TestCase):
     """Tests for EtcdOperator with and without a fixed etcd member."""
