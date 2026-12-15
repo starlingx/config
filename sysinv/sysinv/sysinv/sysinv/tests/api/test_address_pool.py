@@ -600,6 +600,79 @@ class TestPatchMixin(object):
     def test_pxeboot_aio_sx_to_dx_migration(self):
         self._test_aio_sx_to_dx_migration(constants.NETWORK_TYPE_PXEBOOT)
 
+    def test_cluster_host_aio_sx_to_dx_migration_repeated(self):
+        # A rerun of the playbook modifies the pool again after the floating
+        # address has already been released from its interface. The
+        # controller-0 address must keep the interface it was given.
+        nw_type = constants.NETWORK_TYPE_CLUSTER_HOST
+        addrpool = self.find_addrpool_by_networktype(nw_type)
+        response = self._test_aio_sx_to_dx_migration(nw_type)
+        c0_id = response.json['controller0_address_id']
+        ifname = self.dbapi.address_get_by_id(c0_id).ifname
+
+        self.patch_success(
+            self.dbapi.address_pool_get(addrpool.uuid),
+            controller0_address=addrpool.controller0_address,
+            controller1_address=addrpool.controller1_address)
+
+        self.assertEqual(ifname, self.dbapi.address_get_by_id(c0_id).ifname)
+        floating = self.dbapi.address_get_by_id(addrpool.floating_address_id)
+        self.assertIsNone(floating.ifname)
+
+    def test_sx_modify_with_both_unit_addresses_binds_controller0(self):
+        # On AIO-SX the conversion playbook adds both unit addresses before
+        # the mode change sets the migration capability. A modify carrying
+        # both, without the capability, is treated as that step: the
+        # controller-0 address takes the floating address's interface. Once
+        # the system is configured, only a pool such as mgmt, with
+        # controller-0 locked, accepts that modify.
+        self._set_system_mode(constants.SYSTEM_MODE_SIMPLEX)
+        self.mock_utils_is_initial_config_complete.return_value = True
+        nw_type = constants.NETWORK_TYPE_MGMT
+        addrpool = self.find_addrpool_by_networktype(nw_type)
+        interface = self.create_test_interface()
+        floating = self.dbapi.address_get_by_id(addrpool.floating_address_id)
+        self.dbapi.address_update(floating.uuid, {'interface_id': interface.id})
+        self.dbapi.address_destroy_by_id(addrpool.controller0_address_id)
+        self.dbapi.address_destroy_by_id(addrpool.controller1_address_id)
+        self.dbapi.address_pool_update(addrpool.uuid, {
+            'controller0_address_id': None,
+            'controller1_address_id': None})
+
+        response = self.patch_success(
+            addrpool,
+            controller0_address=addrpool.controller0_address,
+            controller1_address=addrpool.controller1_address)
+
+        c0 = self.dbapi.address_get_by_id(
+            response.json['controller0_address_id'])
+        self.assertEqual(interface.ifname, c0.ifname)
+        floating = self.dbapi.address_get_by_id(addrpool.floating_address_id)
+        self.assertIsNone(floating.ifname)
+
+    def test_sx_modify_with_one_unit_address_does_not_bind(self):
+        # A modify that is not the conversion step, here one unit address
+        # only, leaves the floating address on its interface.
+        self._set_system_mode(constants.SYSTEM_MODE_SIMPLEX)
+        self.mock_utils_is_initial_config_complete.return_value = True
+        nw_type = constants.NETWORK_TYPE_MGMT
+        addrpool = self.find_addrpool_by_networktype(nw_type)
+        interface = self.create_test_interface()
+        floating = self.dbapi.address_get_by_id(addrpool.floating_address_id)
+        self.dbapi.address_update(floating.uuid, {'interface_id': interface.id})
+        self.dbapi.address_destroy_by_id(addrpool.controller0_address_id)
+        self.dbapi.address_pool_update(addrpool.uuid, {
+            'controller0_address_id': None})
+
+        response = self.patch_success(
+            addrpool, controller0_address=addrpool.controller0_address)
+
+        c0 = self.dbapi.address_get_by_id(
+            response.json['controller0_address_id'])
+        self.assertIsNone(c0.ifname)
+        floating = self.dbapi.address_get_by_id(addrpool.floating_address_id)
+        self.assertEqual(interface.ifname, floating.ifname)
+
     def _test_aio_sx_to_dx_migration(self, nw_type):
         addrpool = self.find_addrpool_by_networktype(nw_type)
         interface = self.create_test_interface()
@@ -634,6 +707,7 @@ class TestPatchMixin(object):
         c1_address = self.dbapi.address_get_by_id(response.json['controller1_address_id'])
         self.assertEqual(addrpool.uuid, c1_address.pool_uuid)
         self.assertIsNone(c1_address.ifname)
+        return response
 
     @mock.patch('sysinv.common.usm_service.is_usm_authapi_ready', lambda: True)
     @mock.patch('sysinv.common.usm_service.get_platform_upgrade')

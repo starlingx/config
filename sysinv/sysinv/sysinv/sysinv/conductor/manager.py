@@ -444,6 +444,8 @@ class ConductorManager(service.PeriodicService):
         self._kube = None
         # controller uuid -> (etcd servers requested, time of the request)
         self._kube_etcd_servers_requested = {}
+        # joined controller count while learner promotion is held, else None
+        self._etcd_learner_hold = None
         self._fernet = None
         self._inotify = None
         self._image_downloader = None
@@ -9653,13 +9655,11 @@ class ConductorManager(service.PeriodicService):
 
         The member is registered as a learner so the single-member cluster
         keeps its quorum of one while the instance is still being brought
-        up. Service Manager starts the floating instance, so the promotion
-        to a voting member is deferred until the endpoint answers.
-
-        Idempotent: does nothing if the floating member already votes.
+        up. _reconcile_etcd_learners() promotes it once controller-1 has
+        joined.
 
         :param context: request context
-        :returns: True once the member is registered and voting
+        :returns: True once the member is registered and its endpoint answers
         :raises: SysinvException if the member cannot be added
         """
         addresses = self._get_cluster_host_addresses()
@@ -9681,8 +9681,6 @@ class ConductorManager(service.PeriodicService):
             LOG.info("Floating etcd member is registered but not yet serving "
                      "on %s; it stays a learner until it is", client_url)
             return False
-
-        etcd.promote_member(etcd.ETCD_FLOATING_NAME)
         return True
 
     def migrate_etcd_simplex_to_duplex(self, context):
@@ -9734,11 +9732,11 @@ class ConductorManager(service.PeriodicService):
             return
 
         if completed:
-            LOG.info("etcd member '%s' added for duplex operation",
+            LOG.info("etcd member '%s' registered as a learner; the audit "
+                     "promotes it once controller-1 has joined",
                      etcd.ETCD_FLOATING_NAME)
         else:
-            LOG.info("etcd member '%s' registered but not yet voting; the "
-                     "audit will promote it on a later pass",
+            LOG.info("etcd member '%s' registered but not yet serving",
                      etcd.ETCD_FLOATING_NAME)
 
     def _apply_controller_runtime_manifest(self, context, hostname,
@@ -10080,6 +10078,23 @@ class ConductorManager(service.PeriodicService):
                  ', '.join(remaining))
         self.remove_fixed_etcd_members_for_rollback(context)
 
+    def _count_joined_controllers(self):
+        """Return how many controllers are unlocked or provisioned.
+
+        The controller-1 host record exists before the host is installed, so
+        counting records would promote the floating learner during the
+        install. Returns 1, holding the promotion off, on a lookup error.
+        """
+        try:
+            hosts = self.dbapi.ihost_get_by_personality(constants.CONTROLLER)
+        except Exception as e:
+            LOG.warning("Cannot read the controllers (%s); holding off the "
+                        "floating etcd promotion", e)
+            return 1
+        return len([h for h in hosts
+                    if h.administrative == constants.ADMIN_UNLOCKED or
+                    h.invprovision == constants.PROVISIONED])
+
     def _sync_kube_apiserver_etcd_servers(self, context):
         """Point kube-apiserver at the voting etcd members only.
 
@@ -10159,6 +10174,21 @@ class ConductorManager(service.PeriodicService):
         if not learners:
             # Nothing to do.
             return
+
+        # During an SX to DX conversion the floating member sits on
+        # controller-0 next to fixed-0. Promoting it before controller-1 has
+        # joined puts two voters on the node the conversion reboots.
+        n_controllers = self._count_joined_controllers()
+        if n_controllers < etcd.ETCD_PROMOTION_MIN_CONTROLLERS:
+            # The hold can last hours; log it when it starts or changes.
+            log = (LOG.info if n_controllers != self._etcd_learner_hold
+                   else LOG.debug)
+            log("Not promoting etcd learners yet: %d controller(s) "
+                "joined, need %d", n_controllers,
+                etcd.ETCD_PROMOTION_MIN_CONTROLLERS)
+            self._etcd_learner_hold = n_controllers
+            return
+        self._etcd_learner_hold = None
 
         for member in learners:
             name = member.get('name')
