@@ -36,7 +36,7 @@ function create_tmp {
 function remove_tmp {
     # Remove temporary files and directory if not empty
     local uuid=$1
-    rm -f ${tmp_dir}/${uuid}*
+    rm -f "${tmp_dir:?}/${uuid}"*
     rmdir --ignore-fail-on-non-empty ${tmp_dir} &>/dev/null
 }
 
