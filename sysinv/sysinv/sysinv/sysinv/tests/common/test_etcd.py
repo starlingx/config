@@ -8,6 +8,7 @@
 Tests for the etcd utilities.
 """
 
+import socket
 import mock
 from collections import OrderedDict
 from subprocess import TimeoutExpired
@@ -862,6 +863,7 @@ class TestEtcdVotingEndpoints(base.TestCase):
       - IPv6 URLs match whatever form etcd reports them in
       - an unreadable membership returns every endpoint
       - a passed member list is used instead of reading it again
+      - membership is read at the database addresses, with no name lookup
     """
 
     FIXED_0 = 'https://192.168.206.2:2379'
@@ -880,7 +882,7 @@ class TestEtcdVotingEndpoints(base.TestCase):
         self.mock_endpoints = p.start()
         self.addCleanup(p.stop)
 
-    @mock.patch.object(etcd, 'get_members')
+    @mock.patch.object(etcd, 'get_members_at')
     def test_a_learner_and_an_unregistered_member_are_left_out(
             self, mock_members):
         # A fresh install before controller-1 joins: fixed-1 is not
@@ -892,7 +894,7 @@ class TestEtcdVotingEndpoints(base.TestCase):
         self.assertEqual([self.FIXED_0],
                          etcd.get_voting_endpoints_from_db(mock.Mock()))
 
-    @mock.patch.object(etcd, 'get_members')
+    @mock.patch.object(etcd, 'get_members_at')
     def test_every_voter_is_kept_in_order(self, mock_members):
         mock_members.return_value = [
             self._member('controller', self.FLOATING),
@@ -902,7 +904,7 @@ class TestEtcdVotingEndpoints(base.TestCase):
         self.assertEqual([self.FIXED_0, self.FIXED_1, self.FLOATING],
                          etcd.get_voting_endpoints_from_db(mock.Mock()))
 
-    @mock.patch.object(etcd, 'get_members')
+    @mock.patch.object(etcd, 'get_members_at')
     def test_ipv6_urls_match_in_any_form(self, mock_members):
         self.mock_endpoints.return_value = [
             'https://[fd02::2]:2379', 'https://[fd02::1]:2379']
@@ -914,13 +916,13 @@ class TestEtcdVotingEndpoints(base.TestCase):
         self.assertEqual(['https://[fd02::2]:2379'],
                          etcd.get_voting_endpoints_from_db(mock.Mock()))
 
-    @mock.patch.object(etcd, 'get_members', return_value=[])
+    @mock.patch.object(etcd, 'get_members_at', return_value=[])
     def test_unreadable_membership_returns_every_endpoint(
             self, mock_members):
         self.assertEqual([self.FIXED_0, self.FIXED_1, self.FLOATING],
                          etcd.get_voting_endpoints_from_db(mock.Mock()))
 
-    @mock.patch.object(etcd, 'get_members')
+    @mock.patch.object(etcd, 'get_members_at')
     def test_no_matching_voter_returns_every_endpoint(self, mock_members):
         mock_members.return_value = [
             self._member('other', 'https://10.0.0.9:2379')]
@@ -928,7 +930,7 @@ class TestEtcdVotingEndpoints(base.TestCase):
         self.assertEqual([self.FIXED_0, self.FIXED_1, self.FLOATING],
                          etcd.get_voting_endpoints_from_db(mock.Mock()))
 
-    @mock.patch.object(etcd, 'get_members')
+    @mock.patch.object(etcd, 'get_members_at')
     def test_a_passed_member_list_is_used(self, mock_members):
         members = [self._member('fixed-0', self.FIXED_0)]
 
@@ -936,6 +938,123 @@ class TestEtcdVotingEndpoints(base.TestCase):
             [self.FIXED_0],
             etcd.get_voting_endpoints_from_db(mock.Mock(), members=members))
         mock_members.assert_not_called()
+
+    @mock.patch.object(etcd, 'get_cluster_endpoints')
+    @mock.patch.object(etcd, '_resolve_name')
+    @mock.patch.object(etcd, 'get_members')
+    @mock.patch.object(etcd, '_is_endpoint_listening', return_value=True)
+    def test_membership_is_read_at_the_database_addresses(
+            self, mock_accepts, mock_members, mock_resolve, mock_cluster):
+        # Resolving a name that is not in /etc/hosts waits on DNS.
+        mock_members.return_value = [self._member('fixed-0', self.FIXED_0)]
+
+        self.assertEqual([self.FIXED_0],
+                         etcd.get_voting_endpoints_from_db(mock.Mock()))
+
+        mock_members.assert_called_once_with(
+            ','.join([self.FIXED_0, self.FIXED_1, self.FLOATING]))
+        mock_resolve.assert_not_called()
+        mock_cluster.assert_not_called()
+
+
+class TestEtcdMembersAt(base.TestCase):
+    """Tests for asking etcd for its members only where it answers.
+
+    Covers:
+      - only endpoints that accept a connection are asked
+      - the loopback is asked only when no listed endpoint answers
+      - nothing answering returns at once, with no etcdctl
+      - the probe takes IPv4 and IPv6 URLs and reports refusals and timeouts
+        as not answering
+    """
+
+    DOWN = 'https://[aefd:205::1]:2379'
+    UP = 'https://[aefd:205::2]:2379'
+    GONE = 'https://[aefd:205::3]:2379'
+
+    @mock.patch.object(etcd, 'get_members')
+    @mock.patch.object(etcd, '_is_endpoint_listening')
+    def test_only_endpoints_that_answer_are_asked(
+            self, mock_accepts, mock_members):
+        mock_accepts.side_effect = lambda ep: ep == self.UP
+        mock_members.return_value = [{'name': 'fixed-0'}]
+
+        self.assertEqual(
+            [{'name': 'fixed-0'}],
+            etcd.get_members_at([self.UP, self.GONE, self.DOWN]))
+
+        mock_members.assert_called_once_with(self.UP)
+
+    @mock.patch.object(etcd, 'get_members')
+    @mock.patch.object(etcd, '_is_endpoint_listening', return_value=True)
+    def test_every_endpoint_that_answers_is_kept_in_order(
+            self, mock_accepts, mock_members):
+        etcd.get_members_at([self.UP, self.DOWN])
+
+        mock_members.assert_called_once_with(','.join([self.UP, self.DOWN]))
+
+    @mock.patch.object(etcd, 'get_members')
+    @mock.patch.object(etcd, '_is_endpoint_listening', return_value=False)
+    def test_no_endpoint_answering_returns_without_etcdctl(
+            self, mock_accepts, mock_members):
+        self.assertEqual([], etcd.get_members_at([self.DOWN, self.GONE]))
+
+        mock_members.assert_not_called()
+        mock_accepts.assert_called_with(etcd.ETCD_LOCAL_ENDPOINT)
+
+    @mock.patch.object(etcd, 'get_members')
+    @mock.patch.object(etcd, '_is_endpoint_listening')
+    def test_the_loopback_is_asked_when_no_listed_endpoint_answers(
+            self, mock_accepts, mock_members):
+        # The unit address may not be on the interface yet.
+        mock_accepts.side_effect = lambda ep: ep == etcd.ETCD_LOCAL_ENDPOINT
+
+        etcd.get_members_at([self.DOWN, self.GONE])
+
+        mock_members.assert_called_once_with(etcd.ETCD_LOCAL_ENDPOINT)
+
+    @mock.patch.object(etcd, 'get_members')
+    @mock.patch.object(etcd, '_is_endpoint_listening')
+    def test_the_loopback_is_not_asked_when_a_listed_endpoint_answers(
+            self, mock_accepts, mock_members):
+        mock_accepts.side_effect = lambda ep: ep in (
+            self.UP, etcd.ETCD_LOCAL_ENDPOINT)
+
+        etcd.get_members_at([self.UP, self.DOWN])
+
+        mock_members.assert_called_once_with(self.UP)
+
+    @mock.patch('socket.create_connection')
+    def test_the_probe_connects_to_the_address_of_an_ipv6_url(
+            self, mock_connect):
+        self.assertTrue(etcd._is_endpoint_listening(self.UP))
+
+        mock_connect.assert_called_once_with(
+            ('aefd:205::2', 2379), timeout=etcd.ETCD_PROBE_TIMEOUT)
+
+    @mock.patch('socket.create_connection')
+    def test_the_probe_connects_to_the_address_of_an_ipv4_url(
+            self, mock_connect):
+        self.assertTrue(etcd._is_endpoint_listening('https://192.168.206.2:2379'))
+
+        mock_connect.assert_called_once_with(
+            ('192.168.206.2', 2379), timeout=etcd.ETCD_PROBE_TIMEOUT)
+
+    @mock.patch('socket.create_connection')
+    def test_a_refusal_or_a_timeout_is_not_answering(self, mock_connect):
+        for error in (ConnectionRefusedError(), OSError(101, 'unreachable'),
+                      socket.timeout()):
+            mock_connect.side_effect = error
+            self.assertFalse(etcd._is_endpoint_listening(self.DOWN))
+
+    @mock.patch('socket.create_connection')
+    def test_a_url_without_an_address_or_port_is_not_probed(
+            self, mock_connect):
+        # A missing host would be taken as the loopback address.
+        for url in ('https://:2379', 'https://192.168.206.2', 'garbage'):
+            self.assertFalse(etcd._is_endpoint_listening(url))
+
+        mock_connect.assert_not_called()
 
 
 class TestEtcdSameEndpoints(base.TestCase):

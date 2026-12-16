@@ -89,6 +89,10 @@ ETCD_CLUSTER_HOST_NAMES = (
 ETCDCTL_COMMAND_TIMEOUT = '5s'
 ETCDCTL_DIAL_TIMEOUT = '2s'
 
+# Seconds to wait for a TCP connection before an etcd endpoint is taken as
+# not answering.
+ETCD_PROBE_TIMEOUT = 1
+
 # Membership changes are committed through raft before the leader replies, and
 # a snapshot save streams the whole keyspace.
 ETCDCTL_MEMBERSHIP_COMMAND_TIMEOUT = '15s'
@@ -235,12 +239,13 @@ def get_voting_endpoints_from_db(dbapi, port=ETCD_SERVICE_PORT, members=None):
 
     :param dbapi: the database api reference used to resolve addresses.
     :param port: etcd client service port.
-    :param members: member list from get_members(), read when not given.
+    :param members: member list from get_members(), read from the endpoints
+                    that answer when not given.
     :returns: list of ``https://<addr>:<port>`` endpoint URLs.
     """
     endpoints = get_cluster_endpoints_from_db(dbapi, port)
     if members is None:
-        members = get_members()
+        members = get_members_at(endpoints)
     voting = set(_url_key(url)
                  for member in members if is_voting_member(member)
                  for url in member.get('clientURLs', []))
@@ -675,6 +680,45 @@ def get_members(endpoint=None):
     except Exception as e:
         LOG.warning("Failed to list etcd members via %s: %s", endpoint, e)
         return []
+
+
+def _is_endpoint_listening(endpoint, timeout=ETCD_PROBE_TIMEOUT):
+    """Return True when a TCP connection to the etcd endpoint URL succeeds."""
+    parsed = urlparse(endpoint)
+    if not parsed.hostname or not parsed.port:
+        return False
+    try:
+        with socket.create_connection((parsed.hostname, parsed.port),
+                                      timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def get_members_at(endpoints):
+    """Return the etcd cluster members, asked at the endpoints that answer.
+
+    etcdctl retries an endpoint that refuses connections until its command
+    timeout, and resolving a name that is not in /etc/hosts waits on DNS. The
+    hieradata generation runs this for every runtime manifest, when etcd may
+    not be up yet, so only endpoints that accept a connection are asked and
+    the addresses are used as given. The probes run one after another, so an
+    endpoint that drops packets adds ETCD_PROBE_TIMEOUT: up to 3 s with the
+    three duplex endpoints. The loopback refuses at once when etcd is down.
+
+    :param endpoints: etcd client endpoint URLs holding IP addresses.
+    :returns: list of member dicts, empty when neither an endpoint nor the
+              loopback accepts a connection, or the query fails.
+    """
+    reachable = [ep for ep in endpoints if _is_endpoint_listening(ep)]
+    if not reachable and _is_endpoint_listening(ETCD_LOCAL_ENDPOINT):
+        # The unit address may not be on the interface yet while the local
+        # member already answers on the loopback.
+        reachable = [ETCD_LOCAL_ENDPOINT]
+    if not reachable:
+        LOG.debug("No etcd endpoint accepts a connection: %s", endpoints)
+        return []
+    return get_members(','.join(reachable))
 
 
 def _member_id(member):
