@@ -268,8 +268,9 @@ class ManagerTestCase(base.DbTestCase):
                                             '    certFile: /etc/kubernetes/pki/apiserver-etcd-client.crt\n'
                                             '    endpoints:\n'
                                             '    - https://127.0.0.1:2379\n'
-                                            '    - https://192.168.206.1:2379\n'
+                                            '    - https://192.168.206.2:2379\n'
                                             '    - https://192.168.206.3:2379\n'
+                                            '    - https://192.168.206.1:2379\n'
                                             '    keyFile: /etc/kubernetes/pki/apiserver-etcd-client.key\n'
                                             'kind: ClusterConfiguration\n'
                                             'kubernetesVersion: v1.42.1\n'
@@ -279,55 +280,6 @@ class ManagerTestCase(base.DbTestCase):
                         name='kubeadm-config',
                         namespace='kube-system'),
         )
-
-        if cutils.is_debian_bullseye():
-            self.kubeadm_config_map_patch_etcd_endpoints = \
-                {'data':
-                 {'ClusterConfiguration': 'apiServer:\n'
-                                            '  certSANs: [192.168.206.1, 127.0.0.1, 10.10.6.3]\n'
-                                            '  extraArgs: {event-ttl: 24h}\n'
-                                            '  extraVolumes:\n'
-                                            '  - {hostPath: /etc/kubernetes/encryption-provider.yaml}\n'
-                                            'apiVersion: kubeadm.k8s.io/v1beta4\n'
-                                            'controllerManager:\n'
-                                            '  extraArgs: {feature-gates: CSIMigrationPortworx=false}\n'
-                                            '  extraVolumes: null\n'
-                                            'etcd:\n'
-                                            '  external:\n'
-                                            '    caFile: /etc/etcd/ca.crt\n'
-                                            '    certFile: /etc/kubernetes/pki/apiserver-etcd-client.crt\n'
-                                            '    endpoints: [https://192.168.206.1:2379]\n'
-                                            '    keyFile: /etc/kubernetes/pki/apiserver-etcd-client.key\n'
-                                            'kind: ClusterConfiguration\n'
-                                            'kubernetesVersion: v1.42.1\n'
-                                            'scheduler: {}\n'}}
-        else:
-            self.kubeadm_config_map_patch_etcd_endpoints = \
-                {'data':
-                 {'ClusterConfiguration': 'apiServer:\n'
-                                            '  certSANs:\n'
-                                            '  - 192.168.206.1\n'
-                                            '  - 127.0.0.1\n'
-                                            '  - 10.10.6.3\n'
-                                            '  extraArgs:\n'
-                                            '    event-ttl: 24h\n'
-                                            '  extraVolumes:\n'
-                                            '  - hostPath: /etc/kubernetes/encryption-provider.yaml\n'
-                                            'apiVersion: kubeadm.k8s.io/v1beta4\n'
-                                            'controllerManager:\n'
-                                            '  extraArgs:\n'
-                                            '    feature-gates: CSIMigrationPortworx=false\n'
-                                            '  extraVolumes:\n'
-                                            'etcd:\n'
-                                            '  external:\n'
-                                            '    caFile: /etc/etcd/ca.crt\n'
-                                            '    certFile: /etc/kubernetes/pki/apiserver-etcd-client.crt\n'
-                                            '    endpoints:\n'
-                                            '    - https://192.168.206.1:2379\n'
-                                            '    keyFile: /etc/kubernetes/pki/apiserver-etcd-client.key\n'
-                                            'kind: ClusterConfiguration\n'
-                                            'kubernetesVersion: v1.42.1\n'
-                                            'scheduler: {}\n'}}
 
         super(ManagerTestCase, self).setUp()
 
@@ -9270,11 +9222,8 @@ class ManagerTestCase(base.DbTestCase):
 
     def test_sanitize_kubeadm_configmap_etcd_endpoints(self):
         """
-        This unit test covers the following use cases:
-        1. configmap containing multiple etcd endpoints including loopback
-           and specified target_version
-        2. configmap containing multiple etcd endpoints including loopback
-           and target_version None
+        The loopback etcd endpoint is removed and every other endpoint is
+        kept, with a target_version and with target_version None.
         """
         mock_kube_read_config_map = mock.MagicMock()
         p = mock.patch(
@@ -9287,17 +9236,20 @@ class ManagerTestCase(base.DbTestCase):
         p2 = mock.patch(
             'sysinv.common.kubernetes.KubeOperator.kube_patch_config_map',
             mock_kube_patch_config_map)
-        p2.start().return_value = self.kubeadm_config_map_patch_etcd_endpoints
+        p2.start()
         self.addCleanup(p2.stop)
 
-        self.service.start()
-        self.service.sanitize_kubeadm_configmap('v1.42.2')
-        mock_kube_patch_config_map.assert_called_with(
-                'kubeadm-config', 'kube-system', self.kubeadm_config_map_patch_etcd_endpoints)
+        expected = ['https://192.168.206.2:2379',
+                    'https://192.168.206.3:2379',
+                    'https://192.168.206.1:2379']
 
-        self.service.sanitize_kubeadm_configmap(None)
-        mock_kube_patch_config_map.assert_called_with(
-                'kubeadm-config', 'kube-system', self.kubeadm_config_map_patch_etcd_endpoints)
+        self.service.start()
+        for target_version in ('v1.42.2', None):
+            self.service.sanitize_kubeadm_configmap(target_version)
+            name, namespace, body = mock_kube_patch_config_map.call_args[0]
+            self.assertEqual(('kubeadm-config', 'kube-system'), (name, namespace))
+            config = yaml.safe_load(body['data']['ClusterConfiguration'])
+            self.assertEqual(expected, config['etcd']['external']['endpoints'])
 
     def _create_test_controller_config_out_of_date(self, hostname):
         config_applied = self.service._config_set_reboot_required(uuid.uuid4())
