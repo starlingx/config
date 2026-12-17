@@ -16850,8 +16850,11 @@ class EtcdApiserverServersSyncTestCase(base.DbTestCase):
         self.running = {'controller-0': self.ALL, 'controller-1': self.ALL}
 
         patches = {
-            'members': mock.patch('sysinv.common.etcd.get_members',
+            'members': mock.patch('sysinv.common.etcd.get_members_at',
                                   return_value=[{'name': 'fixed-0'}]),
+            'db_endpoints': mock.patch(
+                'sysinv.common.etcd.get_cluster_endpoints_from_db',
+                return_value=self.ALL),
             'voting': mock.patch(
                 'sysinv.common.etcd.get_voting_endpoints_from_db',
                 return_value=self.VOTERS),
@@ -17003,6 +17006,13 @@ class EtcdApiserverServersSyncTestCase(base.DbTestCase):
         self._sync()
 
         self.assertEqual([self.c1.uuid], self._updated())
+
+    def test_membership_is_read_at_the_database_addresses(self):
+        # Resolving a cluster-host name that is not in /etc/hosts waits on
+        # DNS on every audit pass.
+        self._sync()
+
+        self.mocks['members'].assert_called_once_with(self.ALL)
 
     def test_nothing_is_done_during_a_conversion(self):
         self.mocks['migration'].return_value = True

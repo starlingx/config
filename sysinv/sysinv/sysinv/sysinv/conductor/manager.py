@@ -10109,7 +10109,8 @@ class ConductorManager(service.PeriodicService):
         if cutils.is_simplex_to_duplex_migration(self.dbapi):
             return
 
-        members = etcd.get_members()
+        members = etcd.get_members_at(
+            etcd.get_cluster_endpoints_from_db(self.dbapi))
         if not members:
             return
         desired = etcd.get_voting_endpoints_from_db(
