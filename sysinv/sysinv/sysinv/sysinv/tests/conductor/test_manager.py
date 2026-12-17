@@ -16171,8 +16171,11 @@ class EtcdUpgradeMembershipTestCase(base.DbTestCase):
     Covers:
       - both members are registered as learners, never as voters
       - the certificate manifest is applied before the member is started
-      - a member that never becomes healthy is left a learner and the
-        remaining member is still processed
+      - each member is promoted as soon as etcd accepts it, without a
+        health check, since a learner does not answer one
+      - a member that is not promoted in time is left a learner and the
+        pass stops, since etcd accepts one learner at a time
+      - a member that is already a healthy voter is skipped
       - an already-registered member is not registered twice
       - a controller with no address is skipped
     """
@@ -16198,11 +16201,16 @@ class EtcdUpgradeMembershipTestCase(base.DbTestCase):
 
         p = mock.patch('sysinv.common.etcd.get_cluster_health',
                        return_value=(3, 3, []))
-        p.start()
+        self.mock_health = p.start()
+        self.addCleanup(p.stop)
+
+        # Neither member registered yet, unless a test says otherwise.
+        p = mock.patch('sysinv.common.etcd.find_member', return_value=None)
+        self.mock_find = p.start()
         self.addCleanup(p.stop)
 
     @mock.patch('sysinv.common.etcd.promote_member')
-    @mock.patch('sysinv.common.etcd.wait_for_endpoint', return_value=True)
+    @mock.patch('sysinv.common.etcd.wait_for_promotion', return_value=True)
     @mock.patch('sysinv.common.etcd.add_member')
     @mock.patch('sysinv.common.etcd.member_exists', return_value=False)
     def test_both_members_are_registered_as_learners(
@@ -16215,11 +16223,26 @@ class EtcdUpgradeMembershipTestCase(base.DbTestCase):
              mock.call('fixed-1', 'https://192.168.206.3:2380',
                        learner=True)],
             mock_add.call_args_list)
-        self.assertEqual([mock.call('fixed-0'), mock.call('fixed-1')],
-                         mock_promote.call_args_list)
+        self.assertEqual(
+            [mock.call('fixed-0', peer_url='https://192.168.206.2:2380'),
+             mock.call('fixed-1', peer_url='https://192.168.206.3:2380')],
+            mock_wait.call_args_list)
+
+    @mock.patch('sysinv.common.etcd.wait_for_endpoint')
+    @mock.patch('sysinv.common.etcd.wait_for_promotion', return_value=True)
+    @mock.patch('sysinv.common.etcd.add_member')
+    @mock.patch('sysinv.common.etcd.member_exists', return_value=False)
+    def test_a_learner_is_not_waited_on_with_a_health_check(
+            self, mock_exists, mock_add, mock_promote, mock_health_wait):
+        # A learner does not answer 'endpoint health', so waiting on it
+        # always ran to the timeout.
+        self.service.add_fixed_etcd_members_for_upgrade(self.context)
+
+        mock_health_wait.assert_not_called()
+        self.assertEqual(2, mock_promote.call_count)
 
     @mock.patch('sysinv.common.etcd.promote_member')
-    @mock.patch('sysinv.common.etcd.wait_for_endpoint', return_value=True)
+    @mock.patch('sysinv.common.etcd.wait_for_promotion', return_value=True)
     @mock.patch('sysinv.common.etcd.add_member')
     @mock.patch('sysinv.common.etcd.member_exists', return_value=False)
     def test_the_certificate_manifest_runs_before_the_service_starts(
@@ -16234,20 +16257,77 @@ class EtcdUpgradeMembershipTestCase(base.DbTestCase):
             classes[:2])
 
     @mock.patch('sysinv.common.etcd.promote_member')
-    @mock.patch('sysinv.common.etcd.wait_for_endpoint')
+    @mock.patch('sysinv.common.etcd.wait_for_promotion')
     @mock.patch('sysinv.common.etcd.add_member')
     @mock.patch('sysinv.common.etcd.member_exists', return_value=False)
-    def test_an_unhealthy_member_is_left_a_learner(
+    def test_a_member_not_promoted_in_time_is_left_a_learner(
             self, mock_exists, mock_add, mock_wait, mock_promote):
+        # etcd rejects a second learner, so fixed-1 waits for a later pass.
         mock_wait.side_effect = [False, True]
 
         self.service.add_fixed_etcd_members_for_upgrade(self.context)
 
-        # fixed-0 was never promoted, and fixed-1 was still processed.
-        mock_promote.assert_called_once_with('fixed-1')
+        mock_wait.assert_called_once_with(
+            'fixed-0', peer_url='https://192.168.206.2:2380')
+        mock_add.assert_called_once_with(
+            'fixed-0', 'https://192.168.206.2:2380', learner=True)
+        hosts = [call[0][1] for call in self.mock_manifest.call_args_list]
+        self.assertNotIn(constants.CONTROLLER_1_HOSTNAME, hosts)
+
+    @mock.patch('sysinv.common.etcd.is_endpoint_healthy', return_value=True)
+    @mock.patch('sysinv.common.etcd.promote_member')
+    @mock.patch('sysinv.common.etcd.wait_for_promotion', return_value=True)
+    @mock.patch('sysinv.common.etcd.add_member')
+    @mock.patch('sysinv.common.etcd.member_exists', return_value=False)
+    def test_a_later_pass_adds_the_member_the_first_could_not(
+            self, mock_exists, mock_add, mock_wait, mock_promote,
+            mock_healthy):
+        # fixed-0 was promoted on an earlier pass; fixed-1 is still absent.
+        self.mock_find.side_effect = [
+            {'name': 'fixed-0', 'isLearner': False}, None]
+
+        self.service.add_fixed_etcd_members_for_upgrade(self.context)
+
+        mock_add.assert_called_once_with(
+            'fixed-1', 'https://192.168.206.3:2380', learner=True)
+        mock_wait.assert_called_once_with(
+            'fixed-1', peer_url='https://192.168.206.3:2380')
+        hosts = [call[0][1] for call in self.mock_manifest.call_args_list]
+        self.assertNotIn(constants.CONTROLLER_0_HOSTNAME, hosts)
+
+    @mock.patch('sysinv.common.etcd.is_endpoint_healthy', return_value=True)
+    @mock.patch('sysinv.common.etcd.promote_member')
+    @mock.patch('sysinv.common.etcd.add_member')
+    def test_a_complete_membership_is_left_alone(
+            self, mock_add, mock_promote, mock_healthy):
+        # The passes in completed must not re-apply manifests every time.
+        self.mock_find.return_value = {'name': 'fixed', 'isLearner': False}
+
+        self.service.add_fixed_etcd_members_for_upgrade(self.context)
+
+        mock_add.assert_not_called()
+        mock_promote.assert_not_called()
+        self.mock_manifest.assert_not_called()
+        self.mock_health.assert_not_called()
+
+    @mock.patch('sysinv.common.etcd.is_endpoint_healthy', return_value=False)
+    @mock.patch('sysinv.common.etcd.promote_member')
+    @mock.patch('sysinv.common.etcd.wait_for_promotion', return_value=True)
+    @mock.patch('sysinv.common.etcd.add_member')
+    @mock.patch('sysinv.common.etcd.member_exists', return_value=True)
+    def test_a_voter_that_does_not_answer_is_restarted(
+            self, mock_exists, mock_add, mock_wait, mock_promote,
+            mock_healthy):
+        self.mock_find.return_value = {'name': 'fixed', 'isLearner': False}
+
+        self.service.add_fixed_etcd_members_for_upgrade(self.context)
+
+        mock_add.assert_not_called()
+        classes = [call[0][2] for call in self.mock_manifest.call_args_list]
+        self.assertIn(self.service.ETCD_FIXED_RUNTIME_CLASS, classes)
 
     @mock.patch('sysinv.common.etcd.promote_member')
-    @mock.patch('sysinv.common.etcd.wait_for_endpoint', return_value=True)
+    @mock.patch('sysinv.common.etcd.wait_for_promotion', return_value=True)
     @mock.patch('sysinv.common.etcd.add_member')
     @mock.patch('sysinv.common.etcd.member_exists', return_value=True)
     def test_an_existing_member_is_not_registered_twice(
@@ -16261,7 +16341,7 @@ class EtcdUpgradeMembershipTestCase(base.DbTestCase):
         self.assertIn('https://192.168.206.2:2380', peer_urls)
 
     @mock.patch('sysinv.common.etcd.promote_member')
-    @mock.patch('sysinv.common.etcd.wait_for_endpoint', return_value=True)
+    @mock.patch('sysinv.common.etcd.wait_for_promotion', return_value=True)
     @mock.patch('sysinv.common.etcd.add_member')
     @mock.patch('sysinv.common.etcd.member_exists', return_value=False)
     def test_a_controller_without_an_address_is_skipped(
@@ -16606,6 +16686,409 @@ class EtcdMembershipAuditGuardTestCase(base.DbTestCase):
         self.service._audit_etcd_cluster_membership(self.context)
 
         mock_reconcile.assert_called_once()
+
+    def _dispatch(self, state, upgrade_flag):
+        present = {constants.USM_UPGRADE_IN_PROGRESS} if upgrade_flag else set()
+        with mock.patch.object(manager.ConductorManager,
+                               '_reconcile_etcd_learners'), \
+                mock.patch.object(manager.ConductorManager,
+                                  '_etcd_membership_audit_allowed',
+                                  return_value=True), \
+                mock.patch('sysinv.common.utils.is_aio_simplex_system',
+                           return_value=False), \
+                mock.patch.object(manager.ConductorManager,
+                                  '_upgrade_in_progress',
+                                  return_value=mock.Mock(state=state)), \
+                mock.patch('os.path.isfile',
+                           side_effect=lambda f: f in present), \
+                mock.patch.object(manager.ConductorManager,
+                                  'add_fixed_etcd_members_for_upgrade') \
+                as mock_add:
+            self.service._audit_etcd_cluster_membership(self.context)
+        return mock_add
+
+    def test_fixed_members_are_added_in_activate(self):
+        for state in (constants.DEPLOY_STATE_ACTIVATE,
+                      constants.DEPLOY_STATE_ACTIVATE_DONE):
+            mock_add = self._dispatch(state, upgrade_flag=True)
+
+            mock_add.assert_called_once_with(self.context)
+
+    def test_a_missing_member_is_added_in_completed_of_a_major_upgrade(self):
+        # An orchestrated deploy leaves activate-done within a second.
+        mock_add = self._dispatch(constants.DEPLOY_STATE_COMPLETED,
+                                  upgrade_flag=True)
+
+        mock_add.assert_called_once_with(self.context)
+
+    def test_no_member_is_added_in_completed_of_a_patch_deploy(self):
+        mock_add = self._dispatch(constants.DEPLOY_STATE_COMPLETED,
+                                  upgrade_flag=False)
+
+        mock_add.assert_not_called()
+
+    def _dispatch_usm(self, usm_state, upgrade_flag, usm_error=None):
+        # Drives the real _upgrade_in_progress(): get_platform_upgrade()
+        # reports a completed deploy as NotFound.
+        present = {constants.USM_UPGRADE_IN_PROGRESS} if upgrade_flag else set()
+        software_upgrade = mock.Mock(
+            return_value={'state': usm_state} if usm_state else None,
+            side_effect=usm_error)
+        with mock.patch.object(manager.ConductorManager,
+                               '_reconcile_etcd_learners'), \
+                mock.patch.object(manager.ConductorManager,
+                                  '_etcd_membership_audit_allowed',
+                                  return_value=True), \
+                mock.patch('sysinv.common.utils.is_aio_simplex_system',
+                           return_value=False), \
+                mock.patch('sysinv.common.usm_service.get_platform_upgrade',
+                           side_effect=exception.NotFound()), \
+                mock.patch('sysinv.common.usm_service.get_region_name',
+                           return_value='RegionOne'), \
+                mock.patch('sysinv.common.usm_service.get_software_upgrade',
+                           software_upgrade), \
+                mock.patch('os.path.isfile',
+                           side_effect=lambda f: f in present), \
+                mock.patch.object(manager.ConductorManager,
+                                  'migrate_etcd_simplex_to_duplex') \
+                as mock_migrate, \
+                mock.patch.object(manager.ConductorManager,
+                                  'add_fixed_etcd_members_for_upgrade') \
+                as mock_add:
+            self.service._audit_etcd_cluster_membership(self.context)
+        return mock_add, mock_migrate
+
+    def test_completed_hidden_by_the_upgrade_query_still_adds_the_member(self):
+        mock_add, mock_migrate = self._dispatch_usm(
+            constants.DEPLOY_STATE_COMPLETED, upgrade_flag=True)
+
+        mock_add.assert_called_once_with(self.context)
+        mock_migrate.assert_not_called()
+
+    def test_no_deploy_without_the_upgrade_flag_runs_the_migration(self):
+        mock_add, mock_migrate = self._dispatch_usm(None, upgrade_flag=False)
+
+        mock_add.assert_not_called()
+        mock_migrate.assert_called_once_with(self.context)
+
+    def test_an_unreachable_usm_adds_no_member(self):
+        mock_add, mock_migrate = self._dispatch_usm(
+            None, upgrade_flag=True,
+            usm_error=exception.SysinvException("no USM"))
+
+        mock_add.assert_not_called()
+        mock_migrate.assert_not_called()
+
+
+class EtcdUpgradeHostPhaseTestCase(base.DbTestCase):
+    """Fixed etcd members during the host phase of a major upgrade.
+
+    On a duplex system the fixed members exist only from deploy activate to
+    activate-rollback. A controller unlock must not start one outside that
+    window, and the cluster health alarm must not assert while only the
+    floating member is present by design.
+    """
+
+    PEER_UUID = 'peer-host-uuid'
+
+    def setUp(self):
+        super(EtcdUpgradeHostPhaseTestCase, self).setUp()
+        self.service = manager.ConductorManager('test-host', 'test-topic')
+        self.service.dbapi = self.dbapi
+        self.service.host_uuid = 'active-host-uuid'
+        self.context = context.get_admin_context()
+        self.peer = mock.Mock(uuid=self.PEER_UUID, hostname='controller-0')
+
+        p = mock.patch.object(manager.ConductorManager,
+                              '_config_update_hosts', return_value='cfg')
+        p.start()
+        self.addCleanup(p.stop)
+        p = mock.patch.object(manager.ConductorManager,
+                              '_config_apply_runtime_manifest')
+        self.mock_apply = p.start()
+        self.addCleanup(p.stop)
+        p = mock.patch.object(manager.ConductorManager, '_upgrade_in_progress')
+        self.mock_upgrade = p.start()
+        self.addCleanup(p.stop)
+
+    def _set_files(self, upgrade_flag):
+        present = {manager.tsc.INITIAL_CONFIG_COMPLETE_FLAG}
+        if upgrade_flag:
+            present.add(constants.USM_UPGRADE_IN_PROGRESS)
+        p = mock.patch('os.path.isfile', side_effect=lambda f: f in present)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _set_state(self, state):
+        self.mock_upgrade.return_value = (
+            mock.Mock(state=state) if state else None)
+
+    def _applied_classes(self):
+        return [c[0][2]['classes'] for c in self.mock_apply.call_args_list]
+
+    def test_unlock_outside_an_upgrade_starts_the_fixed_member(self):
+        # Install, restore and an ordinary lock/unlock: no upgrade flag.
+        self._set_files(upgrade_flag=False)
+
+        self.service._apply_etcd_runtime_manifest(self.context, self.peer)
+
+        self.assertEqual([[manager.ConductorManager.ETCD_FIXED_RUNTIME_CLASS]],
+                         self._applied_classes())
+        self.mock_upgrade.assert_not_called()
+
+    def test_unlock_in_a_patch_deploy_starts_the_fixed_member(self):
+        # A patch deploy does not create the upgrade flag.
+        self._set_files(upgrade_flag=False)
+        self._set_state(constants.DEPLOY_STATE_HOST_DONE)
+
+        self.service._apply_etcd_runtime_manifest(self.context, self.peer)
+
+        self.assertEqual([[manager.ConductorManager.ETCD_FIXED_RUNTIME_CLASS]],
+                         self._applied_classes())
+
+    def test_unlock_before_activate_or_after_rollback_defers_the_start(self):
+        self._set_files(upgrade_flag=True)
+        for state in (manager.ConductorManager.
+                      ETCD_FIXED_MEMBER_START_DEFERRED_DEPLOY_STATES):
+            self.mock_apply.reset_mock()
+            self._set_state(state)
+
+            self.service._apply_etcd_runtime_manifest(self.context, self.peer)
+
+            self.assertEqual([], self._applied_classes(), state)
+
+    def test_unlock_after_activate_starts_the_fixed_member(self):
+        # After activate the unlock manifest leaves the unit disabled during
+        # the upgrade; the runtime class is what keeps the member running.
+        self._set_files(upgrade_flag=True)
+        for state in (constants.DEPLOY_STATE_ACTIVATE,
+                      constants.DEPLOY_STATE_ACTIVATE_DONE,
+                      constants.DEPLOY_STATE_ACTIVATE_FAILED,
+                      constants.DEPLOY_STATE_ACTIVATE_ROLLBACK_PENDING,
+                      constants.DEPLOY_STATE_COMPLETED):
+            self.mock_apply.reset_mock()
+            self._set_state(state)
+
+            self.service._apply_etcd_runtime_manifest(self.context, self.peer)
+
+            self.assertEqual(
+                [[manager.ConductorManager.ETCD_FIXED_RUNTIME_CLASS]],
+                self._applied_classes(), state)
+
+    @mock.patch.object(manager.ConductorManager,
+                       '_fixed_etcd_member_registered', return_value=False)
+    def test_unlock_with_an_unreadable_deploy_state_defers_the_start(
+            self, mock_registered):
+        self._set_files(upgrade_flag=True)
+        self.mock_upgrade.side_effect = exception.CannotQueryPlatformUpgrade()
+
+        self.service._apply_etcd_runtime_manifest(self.context, self.peer)
+
+        self.assertEqual([], self._applied_classes())
+
+    @mock.patch.object(manager.ConductorManager,
+                       '_fixed_etcd_member_registered', return_value=False)
+    def test_unlock_with_a_failed_usm_query_defers_the_start(
+            self, mock_registered):
+        # A failure outside the USM REST call, such as getting the token.
+        self._set_files(upgrade_flag=True)
+        self.mock_upgrade.side_effect = RuntimeError("keystone down")
+
+        self.service._apply_etcd_runtime_manifest(self.context, self.peer)
+
+        self.assertEqual([], self._applied_classes())
+
+    @mock.patch.object(manager.ConductorManager,
+                       '_fixed_etcd_member_registered', return_value=True)
+    def test_unlock_with_a_failed_usm_query_starts_a_registered_member(
+            self, mock_registered):
+        # After activate the member is registered, so it is started.
+        self._set_files(upgrade_flag=True)
+        self.mock_upgrade.side_effect = RuntimeError("keystone down")
+
+        self.service._apply_etcd_runtime_manifest(self.context, self.peer)
+
+        self.assertEqual([[manager.ConductorManager.ETCD_FIXED_RUNTIME_CLASS]],
+                         self._applied_classes())
+        mock_registered.assert_called_once_with(self.peer)
+
+    @mock.patch('sysinv.common.etcd.find_member')
+    def test_fixed_member_registered_matches_the_host_member(self,
+                                                             mock_find):
+        with mock.patch.object(
+                manager.ConductorManager, '_get_cluster_host_addresses',
+                return_value={'floating': '192.168.206.1',
+                              'controller0': '192.168.206.2',
+                              'controller1': '192.168.206.3'}):
+            mock_find.return_value = {'name': 'fixed-0'}
+            self.assertTrue(
+                self.service._fixed_etcd_member_registered(self.peer))
+            mock_find.assert_called_once_with(
+                'fixed-0', peer_url='https://192.168.206.2:2380')
+
+            mock_find.return_value = None
+            self.assertFalse(
+                self.service._fixed_etcd_member_registered(self.peer))
+
+    @mock.patch('sysinv.common.etcd.find_member',
+                side_effect=Exception('etcd unreachable'))
+    def test_fixed_member_registered_is_false_when_etcd_fails(self,
+                                                              mock_find):
+        with mock.patch.object(
+                manager.ConductorManager, '_get_cluster_host_addresses',
+                return_value={'controller0': '192.168.206.2'}):
+            self.assertFalse(
+                self.service._fixed_etcd_member_registered(self.peer))
+
+    def test_unlock_of_the_active_controller_is_not_gated(self):
+        self._set_files(upgrade_flag=True)
+        self._set_state(constants.DEPLOY_STATE_HOST_DONE)
+        local = mock.Mock(uuid=self.service.host_uuid, hostname='controller-1')
+
+        self.service._apply_etcd_runtime_manifest(self.context, local)
+
+        self.assertEqual([['platform::etcd::runtime']],
+                         self._applied_classes())
+
+    def test_fixed_members_absent_in_the_host_phase_and_host_rollback(self):
+        self._set_files(upgrade_flag=True)
+        for state in (manager.ConductorManager.
+                      ETCD_FIXED_MEMBERS_ABSENT_DEPLOY_STATES):
+            self._set_state(state)
+
+            self.assertTrue(self.service._etcd_fixed_members_absent(), state)
+            self.assertFalse(
+                self.service._etcd_topology_change_in_progress(), state)
+
+    def test_fixed_members_not_absent_in_a_patch_deploy(self):
+        self._set_files(upgrade_flag=False)
+        self._set_state(constants.DEPLOY_STATE_HOST_DONE)
+
+        self.assertFalse(self.service._etcd_fixed_members_absent())
+
+    def test_fixed_members_not_absent_once_they_exist(self):
+        self._set_files(upgrade_flag=True)
+        for state in (constants.DEPLOY_STATE_COMPLETED, None):
+            self._set_state(state)
+
+            self.assertFalse(self.service._etcd_fixed_members_absent(), state)
+            self.assertFalse(
+                self.service._etcd_topology_change_in_progress(), state)
+
+    def test_fixed_members_not_taken_as_absent_after_a_failed_activate(self):
+        # How far activate got is unknown, so the registered membership is
+        # not taken as the target either: the alarm is silenced instead.
+        self._set_files(upgrade_flag=True)
+        for state in (constants.DEPLOY_STATE_ACTIVATE_FAILED,
+                      constants.DEPLOY_STATE_ACTIVATE_ROLLBACK_PENDING,
+                      constants.DEPLOY_STATE_ACTIVATE_ROLLBACK_FAILED):
+            self._set_state(state)
+
+            self.assertFalse(self.service._etcd_fixed_members_absent(), state)
+
+    def test_health_alarm_still_silent_through_activate(self):
+        self._set_files(upgrade_flag=True)
+        for state in (constants.DEPLOY_STATE_ACTIVATE,
+                      constants.DEPLOY_STATE_ACTIVATE_DONE,
+                      constants.DEPLOY_STATE_ACTIVATE_ROLLBACK,
+                      constants.DEPLOY_STATE_ACTIVATE_ROLLBACK_DONE):
+            self._set_state(state)
+
+            self.assertTrue(
+                self.service._etcd_topology_change_in_progress(), state)
+
+    def test_health_alarm_silent_while_a_failed_activate_is_retried(self):
+        # A deploy activate that fails, for instance in an application
+        # update, waits in activate-failed for a retry or a rollback, often
+        # before any fixed member was added.
+        self._set_files(upgrade_flag=True)
+        for state in (constants.DEPLOY_STATE_ACTIVATE_FAILED,
+                      constants.DEPLOY_STATE_ACTIVATE_ROLLBACK_PENDING,
+                      constants.DEPLOY_STATE_ACTIVATE_ROLLBACK_FAILED):
+            self._set_state(state)
+
+            self.assertTrue(
+                self.service._etcd_topology_change_in_progress(), state)
+
+    def test_unlock_after_a_failed_activate_rollback_defers_the_start(self):
+        self._set_files(upgrade_flag=True)
+        self._set_state(constants.DEPLOY_STATE_ACTIVATE_ROLLBACK_FAILED)
+
+        self.service._apply_etcd_runtime_manifest(self.context, self.peer)
+
+        self.assertEqual([], self._applied_classes())
+
+    def _run_health_audit(self, health):
+        self.service.fm_api = mock.Mock()
+        system = mock.Mock(system_mode=constants.SYSTEM_MODE_DUPLEX)
+        with mock.patch.object(manager.cutils, 'is_initial_config_complete',
+                               return_value=True), \
+                mock.patch.object(manager.cutils, 'is_aio_simplex_system',
+                                  return_value=False), \
+                mock.patch.object(self.service,
+                                  'verify_k8s_upgrade_not_in_progress'), \
+                mock.patch.object(self.service, '_verify_restore_in_progress',
+                                  return_value=False), \
+                mock.patch.object(self.service.dbapi, 'isystem_get_one',
+                                  return_value=system), \
+                mock.patch.object(manager.etcd, 'get_cluster_health',
+                                  return_value=health) as mock_health:
+            self.service._audit_etcd_cluster_health(self.context)
+        return mock_health
+
+    def _alarm_reasons(self):
+        return [c[0][0].reason_text
+                for c in self.service.fm_api.set_fault.call_args_list]
+
+    def test_health_audit_silent_after_activate_fails_before_the_add(self):
+        # Observed case: activate failed in an application update before the
+        # audit added fixed-0 and fixed-1, leaving 1 of 3 members.
+        self._set_files(upgrade_flag=True)
+        self._set_state(constants.DEPLOY_STATE_ACTIVATE_FAILED)
+
+        mock_health = self._run_health_audit((1, 3, ['fixed-0', 'fixed-1']))
+
+        mock_health.assert_not_called()
+        self.service.fm_api.set_fault.assert_not_called()
+
+    def test_health_audit_measures_the_floating_member_in_the_host_phase(self):
+        self._set_files(upgrade_flag=True)
+        self._set_state(constants.DEPLOY_STATE_HOST_DONE)
+
+        mock_health = self._run_health_audit((1, 1, []))
+
+        mock_health.assert_called_once_with(system_mode=None)
+        self.service.fm_api.clear_fault.assert_called_once()
+        self.service.fm_api.set_fault.assert_not_called()
+
+    def test_health_audit_alarms_on_a_failed_floating_member(self):
+        self._set_files(upgrade_flag=True)
+        self._set_state(constants.DEPLOY_STATE_HOST_DONE)
+
+        self._run_health_audit((0, 1, ['controller']))
+
+        self.assertEqual(['etcd cluster degraded: 0/1 healthy voting members '
+                          '(degraded: controller)'], self._alarm_reasons())
+
+    def test_health_audit_alarms_when_no_member_answers_in_host_rollback(self):
+        self._set_files(upgrade_flag=True)
+        self._set_state(constants.DEPLOY_STATE_HOST_ROLLBACK)
+
+        self._run_health_audit((0, 0, []))
+
+        self.assertEqual(['etcd cluster degraded: 0/1 healthy voting members '
+                          '(degraded: controller)'], self._alarm_reasons())
+
+    def test_health_audit_uses_the_configured_topology_in_a_patch_deploy(self):
+        self._set_files(upgrade_flag=False)
+        self._set_state(constants.DEPLOY_STATE_HOST_DONE)
+
+        mock_health = self._run_health_audit((2, 3, ['fixed-1']))
+
+        mock_health.assert_called_once_with(
+            system_mode=constants.SYSTEM_MODE_DUPLEX)
+        self.assertEqual(['etcd cluster degraded: 2/3 healthy voting members '
+                          '(degraded: fixed-1)'], self._alarm_reasons())
 
 
 class TestDestroyStaleUploadPlaceholder(base.DbTestCase):

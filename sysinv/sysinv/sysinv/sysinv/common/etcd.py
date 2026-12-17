@@ -525,6 +525,8 @@ ETCD_PORT = 2379
 ETCD_PEER_PORT = 2380
 ETCD_HEALTH_TIMEOUT = 60      # seconds
 ETCD_HEALTH_POLL_INTERVAL = 5  # seconds
+# The error etcd returns while a learner has not caught up with the leader.
+ETCD_LEARNER_NOT_READY = 'in sync with leader'
 
 # Configured cluster size by system mode. Simplex runs the fixed member
 # alone; duplex and standard run fixed-0, fixed-1 and the floating member.
@@ -701,7 +703,7 @@ def add_member(name, peer_url, endpoint=None, learner=True):
         % (name, peer_url))
 
 
-def promote_member(name, endpoint=None):
+def promote_member(name, peer_url=None, endpoint=None):
     """Promote a learner to a voting member.
 
     etcd accepts the promotion only once the learner has caught up with the
@@ -710,24 +712,28 @@ def promote_member(name, endpoint=None):
     towards quorum, which is why it is deferred until after the member is
     serving rather than done at registration time.
 
+    Matched on peer URL as well as name, as find_member() is: a learner
+    that has not started yet carries no name. etcd refuses such a learner
+    with ETCD_LEARNER_NOT_READY, which wait_for_promotion() retries.
+
     Idempotent: a member that already votes is left alone.
 
     :param name: member name to promote
+    :param peer_url: the member's peer URL, which identifies it before it
+                     starts
     :param endpoint: an endpoint of the running cluster
     :raises: SysinvException if the member is absent or cannot be promoted
     """
-    member_id = None
-    for member in get_members(endpoint):
-        if member.get('name') == name:
-            if is_voting_member(member):
-                LOG.info("etcd member '%s' is already a voter", name)
-                return
-            member_id = format(member.get('ID', 0), 'x')
-            break
-
-    if member_id is None:
+    member = find_member(name, peer_url=peer_url, endpoint=endpoint)
+    if member is None:
         raise exception.SysinvException(
             "etcd member '%s' is not in the cluster, cannot promote" % name)
+
+    if is_voting_member(member):
+        LOG.info("etcd member '%s' is already a voter", name)
+        return
+
+    member_id = _member_id(member)
 
     cmd = _etcdctl_base(
         endpoint,
@@ -803,6 +809,44 @@ def wait_for_endpoint(endpoint, timeout=ETCD_HEALTH_TIMEOUT):
             return True
         time.sleep(ETCD_HEALTH_POLL_INTERVAL)
     return False
+
+
+def wait_for_promotion(name, timeout=ETCD_HEALTH_TIMEOUT, endpoint=None,
+                       peer_url=None):
+    """Promote a learner as soon as etcd accepts it, or until the timeout.
+
+    A learner does not serve the read that 'etcdctl endpoint health' makes,
+    so a health check never shows a learner as ready. etcd refuses a
+    promotion until the learner has caught up with the leader, so retrying
+    the promotion is the readiness check.
+
+    The peer URL finds a learner that is registered but has not started
+    yet, so it has no name, and its promotion is retried like any other
+    learner that has not caught up.
+
+    :param name: member name to promote
+    :param timeout: seconds to keep retrying
+    :param endpoint: an endpoint of the running cluster
+    :param peer_url: the member's peer URL, which identifies it before it
+                     starts
+    :returns: True once the member votes, False on timeout
+    :raises: SysinvException for any failure other than a learner that has
+             not caught up yet
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            promote_member(name, peer_url=peer_url, endpoint=endpoint)
+            return True
+        except exception.SysinvException as e:
+            if ETCD_LEARNER_NOT_READY not in str(e):
+                raise
+            last_error = e
+        if time.monotonic() >= deadline:
+            LOG.info("etcd learner '%s' was not promoted within %s "
+                     "seconds: %s", name, timeout, last_error)
+            return False
+        time.sleep(ETCD_HEALTH_POLL_INTERVAL)
 
 
 def get_configured_member_count(system_mode):

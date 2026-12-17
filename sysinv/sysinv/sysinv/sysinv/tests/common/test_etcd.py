@@ -592,6 +592,102 @@ class TestEtcdMembership(base.TestCase):
         self.assertRaises(exception.SysinvException,
                           etcd.promote_member, 'fixed-1')
 
+    @mock.patch.object(etcd, 'get_members')
+    @mock.patch.object(etcd.utils, 'execute')
+    def test_promote_member_finds_an_unstarted_learner_by_peer_url(
+            self, mock_execute, mock_members):
+        # A learner that has not started yet has no name. Found by its peer
+        # URL, it reaches etcd, which refuses it as not yet in sync.
+        peer_url = 'https://192.168.206.2:2380'
+        mock_members.return_value = [
+            {'name': '', 'ID': 0x2a, 'isLearner': True,
+             'peerURLs': [peer_url]}]
+
+        etcd.promote_member('fixed-0', peer_url=peer_url)
+
+        args = mock_execute.call_args[0]
+        self.assertIn('promote', args)
+        self.assertIn('2a', args)
+
+    @mock.patch.object(etcd, 'get_members')
+    def test_promote_member_unstarted_learner_absent_without_peer_url(
+            self, mock_members):
+        mock_members.return_value = [
+            {'name': '', 'ID': 0x2a, 'isLearner': True,
+             'peerURLs': ['https://192.168.206.2:2380']}]
+
+        self.assertRaises(exception.SysinvException,
+                          etcd.promote_member, 'fixed-0')
+
+    @mock.patch.object(etcd.time, 'sleep')
+    @mock.patch.object(etcd, 'get_members')
+    @mock.patch.object(etcd.utils, 'execute')
+    def test_wait_for_promotion_promotes_a_learner_that_starts_late(
+            self, mock_execute, mock_members, mock_sleep):
+        # The learner has no name on the first attempt and is still catching
+        # up on the second; the third is accepted. All three are retried in
+        # the same call rather than left to a later audit pass.
+        peer_url = 'https://192.168.206.2:2380'
+        unstarted = {'name': '', 'ID': 0x2a, 'isLearner': True,
+                     'peerURLs': [peer_url]}
+        started = dict(unstarted, name='fixed-0')
+        mock_members.side_effect = [[unstarted], [started], [started]]
+        not_ready = Exception('etcdserver: can only promote a learner member '
+                              'which is in sync with leader')
+        mock_execute.side_effect = [not_ready, not_ready, ('', '')]
+
+        self.assertTrue(etcd.wait_for_promotion('fixed-0', peer_url=peer_url))
+        self.assertEqual(3, mock_execute.call_count)
+        self.assertEqual(2, mock_sleep.call_count)
+
+    @mock.patch.object(etcd.time, 'sleep')
+    @mock.patch.object(etcd, 'promote_member')
+    def test_wait_for_promotion_passes_the_peer_url(self, mock_promote,
+                                                    mock_sleep):
+        peer_url = 'https://192.168.206.2:2380'
+
+        self.assertTrue(etcd.wait_for_promotion('fixed-0', peer_url=peer_url))
+        mock_promote.assert_called_once_with('fixed-0', peer_url=peer_url,
+                                             endpoint=None)
+
+    @mock.patch.object(etcd.time, 'sleep')
+    @mock.patch.object(etcd, 'promote_member')
+    def test_wait_for_promotion_retries_until_accepted(self, mock_promote,
+                                                       mock_sleep):
+        # etcd refuses a learner that has not caught up yet.
+        mock_promote.side_effect = [
+            exception.SysinvException(
+                'etcdserver: can only promote a learner member which is in '
+                'sync with leader'), None]
+
+        self.assertTrue(etcd.wait_for_promotion('fixed-1'))
+        self.assertEqual(2, mock_promote.call_count)
+
+    @mock.patch.object(etcd.time, 'sleep')
+    @mock.patch.object(etcd.time, 'monotonic')
+    @mock.patch.object(etcd, 'promote_member')
+    def test_wait_for_promotion_gives_up_after_the_timeout(
+            self, mock_promote, mock_time, mock_sleep):
+        mock_promote.side_effect = exception.SysinvException(
+            'etcdserver: can only promote a learner member which is in '
+            'sync with leader')
+        mock_time.side_effect = [0, 30, 61]
+
+        self.assertFalse(etcd.wait_for_promotion('fixed-1', timeout=60))
+        self.assertEqual(2, mock_promote.call_count)
+
+    @mock.patch.object(etcd.time, 'sleep')
+    @mock.patch.object(etcd, 'promote_member')
+    def test_wait_for_promotion_raises_other_errors_at_once(self, mock_promote,
+                                                           mock_sleep):
+        mock_promote.side_effect = exception.SysinvException(
+            "etcd member 'fixed-1' is not in the cluster, cannot promote")
+
+        self.assertRaises(exception.SysinvException,
+                          etcd.wait_for_promotion, 'fixed-1')
+        self.assertEqual(1, mock_promote.call_count)
+        mock_sleep.assert_not_called()
+
 
 class TestEtcdUrlFormatting(base.TestCase):
     """Tests for RFC 2732 formatting of etcd member URLs.

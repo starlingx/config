@@ -413,6 +413,35 @@ class ConductorManager(service.PeriodicService):
     ETCD_FIXED_DISABLE_CLASS = 'platform::etcd::fixed::disable'
     ETCD_CERTS_RUNTIME_CLASS = 'platform::etcd::certs::runtime'
 
+    # Deploy states of a major release upgrade in which the fixed etcd
+    # members of a duplex system are by design not part of the cluster:
+    # before activate adds them, and once activate-rollback has removed
+    # them. Only the floating member is expected in these states.
+    ETCD_FIXED_MEMBERS_ABSENT_DEPLOY_STATES = [
+        constants.DEPLOY_STATE_START,
+        constants.DEPLOY_STATE_START_DONE,
+        constants.DEPLOY_STATE_START_FAILED,
+        constants.DEPLOY_STATE_HOST,
+        constants.DEPLOY_STATE_HOST_DONE,
+        constants.DEPLOY_STATE_HOST_FAILED,
+        constants.DEPLOY_STATE_HOST_ROLLBACK,
+        constants.DEPLOY_STATE_HOST_ROLLBACK_DONE,
+        constants.DEPLOY_STATE_HOST_ROLLBACK_FAILED,
+    ]
+
+    # States in which a controller unlock must not start a fixed etcd
+    # member: the states above, plus activate-rollback, which is removing
+    # the members, and its failed state, from which a retry of
+    # activate-rollback completes the removal. activate-rollback-pending
+    # is not included: the members added at activate are still registered
+    # there and must keep running.
+    ETCD_FIXED_MEMBER_START_DEFERRED_DEPLOY_STATES = (
+        ETCD_FIXED_MEMBERS_ABSENT_DEPLOY_STATES + [
+            constants.DEPLOY_STATE_ACTIVATE_ROLLBACK,
+            constants.DEPLOY_STATE_ACTIVATE_ROLLBACK_DONE,
+            constants.DEPLOY_STATE_ACTIVATE_ROLLBACK_FAILED,
+        ])
+
     def __init__(self, host, topic):
         self.host = host
         self.topic = topic
@@ -7413,6 +7442,8 @@ class ConductorManager(service.PeriodicService):
         host_uuids = [host.uuid]
         if host.uuid == self.host_uuid:
             runtime_class = 'platform::etcd::runtime'
+        elif self._fixed_etcd_member_start_deferred(host):
+            return
         else:
             runtime_class = 'platform::etcd::fixed::runtime'
 
@@ -7425,6 +7456,57 @@ class ConductorManager(service.PeriodicService):
         }
         self._config_apply_runtime_manifest(
             context, config_uuid, config_dict, force=True)
+
+    def _fixed_etcd_member_start_deferred(self, host):
+        """Return True when an unlock must not start the fixed etcd member.
+
+        In a major release upgrade the fixed members are started by deploy
+        activate and stopped by activate-rollback, not by an unlock. The
+        upgrade flag exists only during a major release upgrade.
+        """
+        if not os.path.isfile(constants.USM_UPGRADE_IN_PROGRESS):
+            return False
+
+        try:
+            upgrade = self._upgrade_in_progress()
+        except Exception as e:
+            # Broad on purpose: the query can also fail while getting the
+            # keystone token, and an unlock has no later pass to retry on.
+            # Without the state, a member that activate has registered is
+            # started; one that is not registered is left for activate.
+            registered = self._fixed_etcd_member_registered(host)
+            LOG.warning("Could not read the deploy state; %s the fixed etcd "
+                        "member on %s: %s",
+                        "starting" if registered else "not starting",
+                        host.hostname, e)
+            return not registered
+
+        state = upgrade.state if upgrade else None
+        if state in self.ETCD_FIXED_MEMBER_START_DEFERRED_DEPLOY_STATES:
+            LOG.info("%s unlocked in deploy state %s; the fixed etcd member "
+                     "is started by the deploy activate, not here",
+                     host.hostname, state)
+            return True
+        return False
+
+    def _fixed_etcd_member_registered(self, host):
+        """Return True if the host's fixed etcd member is in the cluster.
+
+        False when the member is absent or etcd cannot be queried.
+        """
+        index = 0 if host.hostname == constants.CONTROLLER_0_HOSTNAME else 1
+        name = "%s-%d" % (etcd.ETCD_FIXED_NAME_PREFIX, index)
+        try:
+            address = self._get_cluster_host_addresses()['controller%d' % index]
+            peer_url = None
+            if address:
+                peer_url = "https://%s:%s" % (
+                    cutils.format_url_address(address), etcd.ETCD_PEER_PORT)
+            return etcd.find_member(name, peer_url=peer_url) is not None
+        except Exception as e:
+            LOG.warning("Could not query etcd membership for %s: %s",
+                        host.hostname, e)
+            return False
 
     def _apply_controlplane_endpoint_manifest(self, context, host):
         """Apply runtime manifest to move controlPlaneEndpoint onto HAProxy.
@@ -9775,16 +9857,22 @@ class ConductorManager(service.PeriodicService):
         The sequence is also why the members are handled one at a time:
         etcd permits ETCD_MAX_LEARNERS learners at once.
 
-        A member that never becomes healthy is left as a learner and the
-        activate is allowed to continue: learners are not counted towards
+        A member that etcd does not accept for promotion in time is left a
+        learner and the pass stops there: etcd accepts one learner at a time,
+        so the next member cannot be registered until this one is promoted.
+        The activate is allowed to continue: learners are not counted towards
         quorum, so the outcome is a degraded cluster carrying an alarm rather
-        than an unavailable one, and the deploy reaches activate-done for the
-        operator to retry.
+        than an unavailable one, and a later pass of the audit completes the
+        membership.
+
+        A member that is already a healthy voter is skipped, so the passes
+        that follow a completed activate do not re-apply its manifests.
 
         :param context: request context
         :raises: SysinvException if a member cannot be registered or promoted
         """
         addresses = self._get_cluster_host_addresses()
+        acted = False
 
         for index, hostname in ((0, constants.CONTROLLER_0_HOSTNAME),
                                 (1, constants.CONTROLLER_1_HOSTNAME)):
@@ -9799,6 +9887,12 @@ class ConductorManager(service.PeriodicService):
                                           etcd.ETCD_PEER_PORT)
             client_url = "https://%s:%s" % (url_address,
                                             etcd.ETCD_PORT)
+
+            member = etcd.find_member(name, peer_url=peer_url)
+            if (member and etcd.is_voting_member(member) and
+                    etcd.is_endpoint_healthy(client_url)):
+                continue
+            acted = True
 
             # The peer URL is passed as well as the name because a member
             # registered on an earlier pass that has not started yet carries
@@ -9820,20 +9914,27 @@ class ConductorManager(service.PeriodicService):
             self._apply_controller_runtime_manifest(
                 context, hostname, self.ETCD_FIXED_RUNTIME_CLASS)
 
-            if not etcd.wait_for_endpoint(client_url):
-                # Not fatal to the activate. A member that never became
-                # healthy is left a learner, and a learner is not counted
+            # Promotion, not a health check, is the readiness test: a
+            # learner does not answer 'endpoint health', and etcd refuses
+            # the promotion until the learner has caught up. The peer URL
+            # finds the learner while its service is still starting and it
+            # has no name yet.
+            if not etcd.wait_for_promotion(name, peer_url=peer_url):
+                # Not fatal to the activate. A member that is not promoted
+                # yet is left a learner, and a learner is not counted
                 # towards quorum, so the cluster is degraded rather than
-                # unavailable. The deploy reaches activate-done with alarm
-                # 850.003 raised, and an operator finishes the job with a
-                # retry.
-                LOG.error("etcd member '%s' did not become healthy after being "
+                # unavailable. Stop here rather than moving on: etcd
+                # rejects a second learner, so the next member is registered
+                # by a later pass once this one has been promoted.
+                LOG.error("etcd member '%s' could not be promoted after being "
                           "started; leaving it a learner so the cluster keeps "
-                          "quorum. Alarm %s describes the condition.",
+                          "quorum. A later pass of the audit completes the "
+                          "membership. Alarm %s describes the condition.",
                           name, fm_constants.FM_ALARM_ID_ETCD_CLUSTER_DEGRADED)
-                continue
+                break
 
-            etcd.promote_member(name)
+        if not acted:
+            return
 
         # Confirm the outcome rather than assuming the loop achieved it.
         # The audit that drives this reports a deferral either way, so
@@ -9841,15 +9942,15 @@ class ConductorManager(service.PeriodicService):
         # routine retry.
         healthy, configured, degraded = etcd.get_cluster_health()
         if healthy != configured:
-            LOG.error("etcd cluster did not reach its configured membership "
-                      "during upgrade activation: %d of %d voting members "
-                      "healthy (%s). Alarm %s describes the condition. The "
-                      "activation is not blocked: the cluster is left "
-                      "degraded, and the members still missing are added by "
-                      "a later pass of the audit or by a retry.",
-                      healthy, configured,
-                      ', '.join(degraded) or 'no detail',
-                      fm_constants.FM_ALARM_ID_ETCD_CLUSTER_DEGRADED)
+            LOG.warning("etcd cluster did not reach its configured membership "
+                        "during upgrade activation: %d of %d voting members "
+                        "healthy (%s). Alarm %s describes the condition. The "
+                        "activation is not blocked: the cluster is left "
+                        "degraded, and the members still missing are added by "
+                        "a later pass of the audit or by a retry.",
+                        healthy, configured,
+                        ', '.join(degraded) or 'no detail',
+                        fm_constants.FM_ALARM_ID_ETCD_CLUSTER_DEGRADED)
         else:
             LOG.info("etcd cluster reached its configured membership during "
                      "upgrade activation: %d of %d voting members healthy",
@@ -9918,6 +10019,9 @@ class ConductorManager(service.PeriodicService):
         procedure is deliberately growing or shrinking the cluster: keyed to
         the registered count the alarm would assert continuously through
         those steps and gate the very operations it exists to protect.
+        In a major upgrade, before activate and after activate-rollback,
+        only the floating member exists by design; there the registered
+        members are measured instead.
 
         The audit is silent while the cluster is deliberately being grown
         or shrunk. Those windows are governed by the sequencing and the
@@ -9956,16 +10060,23 @@ class ConductorManager(service.PeriodicService):
             fm_constants.FM_ENTITY_TYPE_K8S, 'etcd-cluster-health')
 
         try:
+            # Measure the registered members while the fixed members are
+            # absent by design, so a floating member failure still alarms.
+            registered_only = self._etcd_fixed_members_absent()
             system = self.dbapi.isystem_get_one()
             healthy, total, unhealthy = etcd.get_cluster_health(
-                system_mode=system.system_mode)
+                system_mode=None if registered_only else system.system_mode)
         except Exception as e:
             LOG.warning("etcd cluster health audit failed: %s", e)
             return
 
         if total == 0:
-            # Nothing to do.
-            return
+            if not registered_only:
+                # Nothing to do.
+                return
+            # No member answered: the floating member is down.
+            total = 1
+            unhealthy = [etcd.ETCD_FLOATING_NAME]
 
         if healthy == total:
             self.fm_api.clear_fault(
@@ -10020,6 +10131,11 @@ class ConductorManager(service.PeriodicService):
         health alarm must stay silent: it would assert for the duration and
         block the controller lock that the procedure depends on.
 
+        A failed activate or activate-rollback belongs to the same window.
+        The deploy is retried or rolled back from there, and how far the
+        membership changed before the failure is not known: an activate
+        that fails before the audit runs leaves the floating member alone.
+
         A backup or restore relocates the data directories underneath the
         running cluster, so the same suppression applies there.
         """
@@ -10034,8 +10150,25 @@ class ConductorManager(service.PeriodicService):
         state = upgrade.state if upgrade else None
         return state in [constants.DEPLOY_STATE_ACTIVATE,
                          constants.DEPLOY_STATE_ACTIVATE_DONE,
+                         constants.DEPLOY_STATE_ACTIVATE_FAILED,
+                         constants.DEPLOY_STATE_ACTIVATE_ROLLBACK_PENDING,
                          constants.DEPLOY_STATE_ACTIVATE_ROLLBACK,
-                         constants.DEPLOY_STATE_ACTIVATE_ROLLBACK_DONE]
+                         constants.DEPLOY_STATE_ACTIVATE_ROLLBACK_DONE,
+                         constants.DEPLOY_STATE_ACTIVATE_ROLLBACK_FAILED]
+
+    def _etcd_fixed_members_absent(self):
+        """Return True while the fixed members are absent by design.
+
+        In a major release upgrade the fixed members exist only from
+        activate to activate-rollback. Before and after that window the
+        cluster is the floating member alone. Patch deploys do not create
+        the upgrade flag.
+        """
+        if not os.path.isfile(constants.USM_UPGRADE_IN_PROGRESS):
+            return False
+        upgrade = self._upgrade_in_progress()
+        state = upgrade.state if upgrade else None
+        return state in self.ETCD_FIXED_MEMBERS_ABSENT_DEPLOY_STATES
 
     def _reconcile_etcd_rollback(self, context):
         """Reduce the cluster to the floating member for a rollback.
@@ -10074,9 +10207,10 @@ class ConductorManager(service.PeriodicService):
         The promotion attempt is itself the readiness check. etcd refuses to
         promote a learner that has not caught up with the leader.
 
-        A learner that has not started carries no name and is skipped, since
-        promotion is by name. At most one is promoted per pass, matching
-        etcd's --max-learners default of 1.
+        A learner that has not started carries no name and is skipped: etcd
+        refuses to promote it until it has started and caught up. At most
+        one is promoted per pass, matching etcd's --max-learners default of
+        1.
         """
         learners = [member for member in etcd.get_members()
                     if not etcd.is_voting_member(member)]
@@ -10087,9 +10221,8 @@ class ConductorManager(service.PeriodicService):
         for member in learners:
             name = member.get('name')
             if not name:
-                # Registered but not yet started. etcd learns the name when
-                # the member introduces itself, and promotion is by name, so
-                # there is nothing to promote yet.
+                # Registered but not yet started; etcd refuses to promote
+                # it yet.
                 continue
 
             try:
@@ -10105,6 +10238,25 @@ class ConductorManager(service.PeriodicService):
             LOG.info("Promoted etcd learner '%s' to a voting member", name)
             return
 
+    def _usm_deploy_state(self):
+        """Return the deploy state exactly as USM reports it.
+
+        Unlike _upgrade_in_progress(), a completed deploy is returned as
+        completed rather than as no upgrade.
+
+        :returns: the deploy state, or None if there is no deploy or USM
+                  cannot be reached
+        """
+        try:
+            response = usm_service.get_software_upgrade(
+                usm_service.get_region_name(self.dbapi))
+        except Exception as e:
+            # Broad on purpose, as in _fixed_etcd_member_start_deferred():
+            # the audit retries on its next pass.
+            LOG.warning("Could not query the USM deploy state: %s", e)
+            return None
+        return response.get('state') if response else None
+
     @periodic_task.periodic_task(
         spacing=CONF.conductor_periodic_task_intervals.etcd_cluster_membership)
     def _audit_etcd_cluster_membership(self, context):
@@ -10114,6 +10266,9 @@ class ConductorManager(service.PeriodicService):
         Each operation waits for the cluster to be reachable, and each is
         idempotent, so a pass with nothing to do is a no-op:
           - activate / activate-done   -> add the fixed members
+          - completed, major upgrade   -> add any fixed member the
+                                          activate could not, until deploy
+                                          delete
           - activate-rollback*         -> remove the fixed members
           - no deploy in progress      -> finish a simplex-to-duplex
                                           conversion
@@ -10128,15 +10283,27 @@ class ConductorManager(service.PeriodicService):
 
         upgrade = self._upgrade_in_progress()
         state = upgrade.state if upgrade else None
+        if (state is None and
+                os.path.isfile(constants.USM_UPGRADE_IN_PROGRESS)):
+            # get_platform_upgrade() reports a completed deploy as no
+            # upgrade, so a major upgrade in completed reads as None above.
+            state = self._usm_deploy_state()
 
         try:
-            if state in [constants.DEPLOY_STATE_ACTIVATE,
-                         constants.DEPLOY_STATE_ACTIVATE_DONE]:
+            # An orchestrated deploy moves from activate-done to completed
+            # within a second, so a member the activate could not add (one
+            # that was slow to become healthy) is added in completed. The
+            # upgrade flag limits this to a major upgrade.
+            if (state in [constants.DEPLOY_STATE_ACTIVATE,
+                          constants.DEPLOY_STATE_ACTIVATE_DONE] or
+                    (state == constants.DEPLOY_STATE_COMPLETED and
+                     os.path.isfile(constants.USM_UPGRADE_IN_PROGRESS))):
                 self.add_fixed_etcd_members_for_upgrade(context)
             elif state in [constants.DEPLOY_STATE_ACTIVATE_ROLLBACK,
                            constants.DEPLOY_STATE_ACTIVATE_ROLLBACK_DONE]:
                 self._reconcile_etcd_rollback(context)
-            elif state is None:
+            elif (state is None and
+                    not os.path.isfile(constants.USM_UPGRADE_IN_PROGRESS)):
                 self.migrate_etcd_simplex_to_duplex(context)
         except Exception as e:
             # Never let a membership failure kill the audit loop. The next
