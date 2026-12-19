@@ -18651,3 +18651,97 @@ class EtcdHealthAuditTestCase(base.DbTestCase):
         mock_health.assert_called_once_with(
             system_mode=constants.SYSTEM_MODE_MULTIPLEX, controller_count=3)
         self.service.fm_api.set_fault.assert_not_called()
+
+
+class MultiplexControllerCountAlarmTestCase(base.DbTestCase):
+    """250.005 is raised below the multiplex controller minimum and cleared
+    at it."""
+
+    def setUp(self):
+        super(MultiplexControllerCountAlarmTestCase, self).setUp()
+        self.service = manager.ConductorManager('test-host', 'test-topic')
+        self.service.dbapi = self.dbapi
+        self.service.fm_api = mock.Mock()
+        self.service.fm_api.get_fault.return_value = None
+        self.context = context.get_admin_context()
+        self.system = mock.Mock(uuid='system-uuid',
+                                system_mode=constants.SYSTEM_MODE_MULTIPLEX)
+        for target, name, value in (
+                (cutils, 'is_initial_config_complete', True),
+                (self.dbapi, 'isystem_get_one', self.system)):
+            p = mock.patch.object(target, name, return_value=value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _controllers(self, *provision):
+        for unit, state in enumerate(provision):
+            dbutils.create_test_ihost(
+                personality=constants.CONTROLLER,
+                hostname='controller-%d' % unit, uuid=str(uuid.uuid4()),
+                mgmt_mac='00:11:22:33:44:8%d' % unit, invprovision=state)
+
+    def _audit(self):
+        self.service._audit_multiplex_controller_count(self.context)
+
+    def test_alarm_below_the_minimum(self):
+        self._controllers(constants.PROVISIONED, constants.PROVISIONED)
+
+        self._audit()
+
+        fault = self.service.fm_api.set_fault.call_args[0][0]
+        self.assertEqual(
+            fm_constants.FM_ALARM_ID_MULTIPLEX_CONTROLLERS_BELOW_MINIMUM,
+            fault.alarm_id)
+        self.assertEqual('system=system-uuid', fault.entity_instance_id)
+        self.assertEqual(fm_constants.FM_ALARM_SEVERITY_MAJOR, fault.severity)
+        self.assertEqual("Multiplex system has fewer controllers than the "
+                         "minimum of 3.", fault.reason_text)
+        self.service.fm_api.clear_fault.assert_not_called()
+
+    def test_alarm_log_names_the_provisioned_controllers(self):
+        self._controllers(constants.PROVISIONED, constants.UNPROVISIONED,
+                          constants.PROVISIONED)
+
+        with mock.patch.object(manager.LOG, 'warning') as mock_warning:
+            self._audit()
+
+        mock_warning.assert_called_once_with(
+            "%s Provisioned controllers (%d): %s",
+            "Multiplex system has fewer controllers than the minimum of 3.",
+            2, "controller-0, controller-2")
+
+    def test_a_controller_being_added_does_not_clear_the_alarm(self):
+        self._controllers(constants.PROVISIONED, constants.PROVISIONED,
+                          constants.UNPROVISIONED)
+
+        self._audit()
+
+        self.service.fm_api.set_fault.assert_called_once()
+
+    def test_cleared_at_the_minimum(self):
+        self._controllers(constants.PROVISIONED, constants.PROVISIONED,
+                          constants.PROVISIONED)
+
+        self._audit()
+
+        self.service.fm_api.clear_fault.assert_called_once_with(
+            fm_constants.FM_ALARM_ID_MULTIPLEX_CONTROLLERS_BELOW_MINIMUM,
+            'system=system-uuid')
+        self.service.fm_api.set_fault.assert_not_called()
+
+    def test_not_raised_again_while_set(self):
+        self._controllers(constants.PROVISIONED, constants.PROVISIONED)
+        self.service.fm_api.get_fault.return_value = mock.Mock()
+
+        self._audit()
+
+        self.service.fm_api.set_fault.assert_not_called()
+
+    def test_duplex_is_not_audited(self):
+        self.system.system_mode = constants.SYSTEM_MODE_DUPLEX
+        self._controllers(constants.PROVISIONED)
+
+        self._audit()
+
+        self.service.fm_api.set_fault.assert_not_called()
+        self.service.fm_api.clear_fault.assert_not_called()
