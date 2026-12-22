@@ -18602,3 +18602,48 @@ class KubeApiserverLoadBalancerTestCase(base.DbTestCase):
         lb = self._configure(constants.UNPROVISIONED,
                              constants.SYSTEM_MODE_DUPLEX)
         lb.assert_not_called()
+
+
+class EtcdHealthAuditTestCase(base.DbTestCase):
+    """The etcd health alarm audit sizes the cluster by provisioned
+    controllers."""
+
+    def setUp(self):
+        super(EtcdHealthAuditTestCase, self).setUp()
+        self.service = manager.ConductorManager('test-host', 'test-topic')
+        self.service.dbapi = self.dbapi
+        self.service.fm_api = mock.Mock()
+        self.context = context.get_admin_context()
+        for target, name, value in (
+                (cutils, 'is_initial_config_complete', True),
+                (self.service, 'verify_k8s_upgrade_not_in_progress', None),
+                (self.service, '_verify_restore_in_progress', False),
+                (self.service, '_etcd_topology_change_in_progress', False),
+                (self.dbapi, 'isystem_get_one', mock.Mock(
+                    system_mode=constants.SYSTEM_MODE_MULTIPLEX,
+                    system_type=constants.TIS_AIO_BUILD))):
+            p = mock.patch.object(target, name, return_value=value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    @mock.patch('sysinv.common.etcd.get_cluster_health')
+    def test_a_controller_being_added_raises_no_alarm(self, mock_health):
+        # Three provisioned controllers with three healthy members, and a
+        # fourth added but not installed: the cluster is complete.
+        for unit, provision in ((0, constants.PROVISIONED),
+                                (1, constants.PROVISIONED),
+                                (2, constants.PROVISIONED),
+                                (3, constants.UNPROVISIONED)):
+            dbutils.create_test_ihost(
+                personality=constants.CONTROLLER,
+                hostname='controller-%d' % unit,
+                uuid=str(uuid.uuid4()),
+                mgmt_mac='00:11:22:33:44:6%d' % unit,
+                invprovision=provision)
+        mock_health.return_value = (3, 3, [])
+
+        self.service._audit_etcd_cluster_health(self.context)
+
+        mock_health.assert_called_once_with(
+            system_mode=constants.SYSTEM_MODE_MULTIPLEX, controller_count=3)
+        self.service.fm_api.set_fault.assert_not_called()
