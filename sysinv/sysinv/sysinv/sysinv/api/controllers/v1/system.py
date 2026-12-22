@@ -16,7 +16,7 @@
 #    License for the specific language governing permissions and limitations
 #    under the License.
 #
-# Copyright (c) 2013-2021,2024 Wind River Systems, Inc.
+# Copyright (c) 2013-2021,2024,2026 Wind River Systems, Inc.
 #
 
 import jsonpatch
@@ -458,18 +458,52 @@ class SystemController(rest.RestController):
             if p['path'] == '/system_mode' and rpc_isystem.system_mode is not None:
                 new_system_mode = p['value']
 
-                if rpc_isystem.system_type != constants.TIS_AIO_BUILD:
-                    msg = "system_mode can only be modified on an AIO system"
+                # Mode is otherwise meaningful only on an AIO system,
+                # where it selects between one and two controllers. Multiplex
+                # counts controllers, which a Standard system has too, so it
+                # is permitted on both system types.
+                if (rpc_isystem.system_type != constants.TIS_AIO_BUILD and
+                        new_system_mode != constants.SYSTEM_MODE_MULTIPLEX):
+                    msg = ("system_mode can only be modified to %s on an AIO "
+                           "system" % new_system_mode)
                     raise wsme.exc.ClientSideError(msg)
 
                 # Allow modification to system mode during bootstrap. Once the
                 # initial configuration is complete, this type of request will
                 # be bound to the conditions below.
                 if cutils.is_initial_config_complete():
+                    # A system can grow (simplex -> duplex/duplex-direct,
+                    # and duplex/duplex-direct -> multiplex) and can
+                    # switch between duplex and duplex-direct, but it cannot
+                    # shrink back to simplex once initial configuration is
+                    # complete.
                     if rpc_isystem.system_mode != constants.SYSTEM_MODE_SIMPLEX and \
                             new_system_mode == constants.SYSTEM_MODE_SIMPLEX:
                         msg = _("Cannot modify system mode from %s "
-                                "to %s." % (rpc_isystem.system_mode, new_system_mode))
+                                "to %s." % (rpc_isystem.system_mode,
+                                            new_system_mode))
+                        raise wsme.exc.ClientSideError(msg)
+                    # Multiplex is reconfigured from duplex. It requires at
+                    # least three controllers, two of which are the Service
+                    # Manager pair, and the migration that moves controller-0
+                    # off the floating addresses is only defined for growth
+                    # to duplex: a simplex system converted straight to
+                    # multiplex is left with no migration capability set, so
+                    # the addresses of controller-0 cannot be resolved while
+                    # it is still holding the floating ones. Grow to duplex
+                    # first, then to multiplex.
+                    if (rpc_isystem.system_mode ==
+                            constants.SYSTEM_MODE_SIMPLEX and
+                            new_system_mode ==
+                            constants.SYSTEM_MODE_MULTIPLEX):
+                        msg = _("Cannot modify system mode from %s to %s "
+                                "directly. Modify to %s or %s first, then to "
+                                "%s."
+                                % (constants.SYSTEM_MODE_SIMPLEX,
+                                   constants.SYSTEM_MODE_MULTIPLEX,
+                                   constants.SYSTEM_MODE_DUPLEX,
+                                   constants.SYSTEM_MODE_DUPLEX_DIRECT,
+                                   constants.SYSTEM_MODE_MULTIPLEX))
                         raise wsme.exc.ClientSideError(msg)
                     if rpc_isystem.system_mode == constants.SYSTEM_MODE_SIMPLEX:
                         self._check_controller_locked()

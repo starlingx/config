@@ -70,6 +70,11 @@ class SmPuppet(openstack.OpenstackBasePuppet):
                 host_ip = constants.CONTROLLER_0_FQDN
             elif host.hostname == constants.CONTROLLER_1_HOSTNAME:
                 host_ip = constants.CONTROLLER_1_FQDN
+            else:
+                # Multiplex controllers past the pair have no dedicated FQDN
+                # constant. Build it the same way those constants are built;
+                # the name resolves for every configured controller.
+                host_ip = '%s.%s' % (host.hostname, constants.INTERNAL_DOMAIN)
         else:
             address = self._get_address_by_name(
                 host.hostname, constants.NETWORK_TYPE_MGMT)

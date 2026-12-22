@@ -898,3 +898,108 @@ class TestSystemUpdateVswitchType(TestSystem):
         response = self.patch_json(self._get_path(self.system.uuid), patch)
         self.assertEqual(constants.VSWITCH_TYPE_NONE,
                          response.json['capabilities']['vswitch_type'])
+
+
+@mock.patch('socket.gethostname', return_value='controller-0')
+@mock.patch('sysinv.api.controllers.v1.system.SystemController.'
+            '_check_controller_locked')
+class TestSystemUpdateModeTransitions(TestSystem):
+    """Validate system_mode transitions once initial config is complete.
+
+    A system can grow (simplex -> duplex/duplex-direct, and
+    duplex/duplex-direct -> multiplex) and can switch between
+    duplex and duplex-direct, but it cannot shrink back to simplex.
+    Multiplex is the mode added by this change; these tests cover growing
+    into multiplex, confirm shrink-to-simplex stays rejected, and confirm
+    that simplex cannot be converted straight to multiplex.
+    """
+
+    def setUp(self):
+        super(TestSystemUpdateModeTransitions, self).setUp()
+        self.dbapi = db_api.get_instance()
+
+    def _make_system(self, system_type, system_mode):
+        self.system = dbutils.create_test_isystem(system_type=system_type,
+                                                  system_mode=system_mode)
+        # Provide the interfaces required by _check_interfaces for any
+        # transition that is not to simplex.
+        self.test_network = TestNetworkSetup(
+            self.system,
+            controller_administrative_status=constants.ADMIN_LOCKED)
+        self.test_network._create_mgmt_interface_network()
+        self.test_network._create_cluster_host_interface_network()
+
+    def _transition(self, from_type, from_mode, to_mode,
+                    expect_errors=False, msg=None):
+        self._make_system(from_type, from_mode)
+        update = {"system_mode": to_mode}
+        self._patch_and_check(self._get_path(self.system.uuid), update,
+                              expect_errors=expect_errors,
+                              expected_error_message=msg)
+
+    # ---- growing into multiplex is allowed ----
+    @mock.patch('sysinv.common.utils.is_initial_config_complete',
+                return_value=True)
+    def test_duplex_to_multiplex_allowed(self, mock_init, mock_locked,
+                                         mock_host):
+        self._transition(constants.TIS_AIO_BUILD,
+                         constants.SYSTEM_MODE_DUPLEX,
+                         constants.SYSTEM_MODE_MULTIPLEX)
+
+    @mock.patch('sysinv.common.utils.is_initial_config_complete',
+                return_value=True)
+    def test_duplex_direct_to_multiplex_allowed(self, mock_init, mock_locked,
+                                                mock_host):
+        self._transition(constants.TIS_AIO_BUILD,
+                         constants.SYSTEM_MODE_DUPLEX_DIRECT,
+                         constants.SYSTEM_MODE_MULTIPLEX)
+
+    @mock.patch('sysinv.common.utils.is_initial_config_complete',
+                return_value=True)
+    def test_std_duplex_to_multiplex_allowed(self, mock_init, mock_locked,
+                                             mock_host):
+        self._transition(constants.TIS_STD_BUILD,
+                         constants.SYSTEM_MODE_DUPLEX,
+                         constants.SYSTEM_MODE_MULTIPLEX)
+
+    # ---- simplex cannot be converted straight to multiplex ----
+    @mock.patch('sysinv.common.utils.is_initial_config_complete',
+                return_value=True)
+    def test_simplex_to_multiplex_rejected(self, mock_init, mock_locked,
+                                           mock_host):
+        msg = ("Cannot modify system mode from %s to %s directly. "
+               "Modify to %s or %s first, then to %s." %
+               (constants.SYSTEM_MODE_SIMPLEX,
+                constants.SYSTEM_MODE_MULTIPLEX,
+                constants.SYSTEM_MODE_DUPLEX,
+                constants.SYSTEM_MODE_DUPLEX_DIRECT,
+                constants.SYSTEM_MODE_MULTIPLEX))
+        self._transition(constants.TIS_AIO_BUILD,
+                         constants.SYSTEM_MODE_SIMPLEX,
+                         constants.SYSTEM_MODE_MULTIPLEX,
+                         expect_errors=True, msg=msg)
+
+    # ---- shrinking back to simplex is rejected ----
+    @mock.patch('sysinv.common.utils.is_initial_config_complete',
+                return_value=True)
+    def test_duplex_to_simplex_rejected(self, mock_init, mock_locked,
+                                        mock_host):
+        msg = ("Cannot modify system mode from %s to %s." %
+               (constants.SYSTEM_MODE_DUPLEX,
+                constants.SYSTEM_MODE_SIMPLEX))
+        self._transition(constants.TIS_AIO_BUILD,
+                         constants.SYSTEM_MODE_DUPLEX,
+                         constants.SYSTEM_MODE_SIMPLEX,
+                         expect_errors=True, msg=msg)
+
+    @mock.patch('sysinv.common.utils.is_initial_config_complete',
+                return_value=True)
+    def test_multiplex_to_simplex_rejected(self, mock_init, mock_locked,
+                                           mock_host):
+        msg = ("Cannot modify system mode from %s to %s." %
+               (constants.SYSTEM_MODE_MULTIPLEX,
+                constants.SYSTEM_MODE_SIMPLEX))
+        self._transition(constants.TIS_AIO_BUILD,
+                         constants.SYSTEM_MODE_MULTIPLEX,
+                         constants.SYSTEM_MODE_SIMPLEX,
+                         expect_errors=True, msg=msg)

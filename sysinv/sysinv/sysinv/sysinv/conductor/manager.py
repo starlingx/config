@@ -18158,12 +18158,10 @@ class ConductorManager(service.PeriodicService):
 
         hostname = subprocess.check_output(  # pylint: disable=not-callable
                 ["hostname"], universal_newlines=True).rstrip()
-        validHostnames = [constants.CONTROLLER_0_HOSTNAME,
-                            constants.CONTROLLER_1_HOSTNAME]
         if hostname == 'localhost':
             raise exception.SysinvException(_(
                 "ERROR: Host undefined. Unable to install license"))
-        elif hostname not in validHostnames:
+        elif not cutils.is_valid_controller_hostname(self.dbapi, hostname):
             raise exception.SysinvException(_(
                 "ERROR: Invalid hostname for controller node: %s") % hostname)
 

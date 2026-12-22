@@ -323,6 +323,14 @@ def _assign_addresses_to_controller_iface(host, interface_id, network, addrpools
     else:
         hostname = host.hostname
     id_field = HOSTNAME_ADDRESS_ID_FIELDS.get(hostname)
+    if id_field is None:
+        # The address pool carries dedicated fields for the floating address
+        # and the Service Manager pair only. Controllers beyond that pair
+        # hold their addresses as ordinary named records, exactly as any
+        # other host does, so allocate them by name.
+        _assign_addresses_to_non_controller_iface(host, interface_id, network,
+                                                  addrpools, dbapi)
+        return
     for addrpool in addrpools:
         address_id = getattr(addrpool, id_field)
         if address_id:

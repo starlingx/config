@@ -494,7 +494,7 @@ start()
         fatal_error "Host undefined. Unable to perform config"
     fi
 
-    if [ $HOST != "controller-0" -a $HOST != "controller-1" ]
+    if [[ ! "$HOST" =~ ^controller-[0-9]+$ ]]
     then
         fatal_error "Invalid hostname for controller node: $HOST"
     fi

@@ -229,10 +229,11 @@ class LdapPuppet(base.BasePuppet):
             }
 
         # Rest of the configuration is required only for controller hosts
-        if host.hostname == constants.CONTROLLER_0_HOSTNAME:
-            server_id = '001'
-        elif host.hostname == constants.CONTROLLER_1_HOSTNAME:
-            server_id = '002'
+        unit = utils.get_controller_unit_number(host)
+        if unit is not None:
+            # The syncrepl server id follows the controller unit number and
+            # is 1-based: controller-0 carries 001 and controller-1 002.
+            server_id = '%03d' % (unit + 1)
         else:
             raise Exception("unknown controller hostname {}".format(
                 host.hostname))
