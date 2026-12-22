@@ -46,6 +46,10 @@ def _print_ihost_show(ihost, columns=None, output_format=None):
                 fields.append('subfunction_avail')
         if ihost.peers:
             fields.append('peers')
+        # The controller unit number is only meaningful on controllers.
+        if ihost.personality == 'controller' and \
+                getattr(ihost, 'unit_number', None) is not None:
+            fields.append('unit_number')
 
     # Do not display the trailing '+' which indicates the audit iterations
     if ihost.install_state_info:

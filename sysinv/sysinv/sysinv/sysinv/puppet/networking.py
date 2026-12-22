@@ -52,7 +52,11 @@ class NetworkingPuppet(base.BasePuppet):
         config.update(self._get_storage_interface_config())
         config.update(self._get_admin_interface_config())
         config.update(self._get_instance_ptp_config(host))
-        if host.personality == constants.CONTROLLER:
+        # OAM is scoped to the Service Manager pair (controller-0 and
+        # controller-1). Controllers beyond the SM pair (unit number >= 2 on a
+        # multiplex system) do not participate in OAM, so do not emit an OAM
+        # interface configuration for them.
+        if utils.is_sm_managed_controller(host):
             config.update(self._get_oam_interface_config())
         return config
 

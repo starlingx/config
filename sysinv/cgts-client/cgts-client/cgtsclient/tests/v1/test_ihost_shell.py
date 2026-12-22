@@ -5,11 +5,13 @@
 #
 
 import mock
+import testtools
 import yaml
 
 from cgtsclient.tests import test_shell
 from cgtsclient.v1.ihost import ihost
 from cgtsclient.v1.ihost import ihost_kernel
+from cgtsclient.v1 import iHost_shell
 from cgtsclient.v1.kube_host_upgrade import KubeHostUpgrade
 
 FAKE_KUBE_HOST_UPGRADE = {
@@ -258,3 +260,44 @@ class HostTest(test_shell.ShellTest):
         results = self.shell(f"vim-host-audit {FAKE_IHOST['hostname']}")
         self.assertIn("Host audit initiated successfully", results)
         mock_vim_host_audit.assert_called_once_with(FAKE_IHOST['uuid'])
+
+
+class HostShowUnitNumberTest(testtools.TestCase):
+    """host-show lists unit_number for controllers that have one."""
+
+    BASE = {'id': 1, 'uuid': '1be26c0b-03f2-4d2e-ae87-c02d7f33c123',
+            'hostname': 'controller-2', 'personality': 'controller',
+            'subfunctions': 'controller', 'peers': None,
+            'install_state': None, 'install_state_info': None}
+
+    def _shown(self, **values):
+        fields = dict(self.BASE, **values)
+        with mock.patch('cgtsclient.common.utils.print_dict_with_format') \
+                as mock_print:
+            iHost_shell._print_ihost_show(ihost(None, fields, True))
+        return mock_print.call_args[0][0]
+
+    def test_controller_unit_number_is_shown(self):
+        data = self._shown(unit_number=2)
+        self.assertEqual(2, data['unit_number'])
+
+    def test_unit_number_zero_is_shown(self):
+        data = self._shown(hostname='controller-0', unit_number=0)
+        self.assertEqual(0, data['unit_number'])
+
+    def test_controller_without_unit_number_is_not_shown(self):
+        self.assertNotIn('unit_number', self._shown(unit_number=None))
+
+    def test_worker_unit_number_is_not_shown(self):
+        data = self._shown(hostname='compute-0', personality='worker',
+                           subfunctions='worker', unit_number=0)
+        self.assertNotIn('unit_number', data)
+
+    def test_requested_columns_are_unchanged(self):
+        fields = dict(self.BASE, unit_number=2)
+        with mock.patch('cgtsclient.common.utils.print_dict_with_format') \
+                as mock_print:
+            iHost_shell._print_ihost_show(ihost(None, fields, True),
+                                          columns=['hostname'])
+        self.assertEqual({'hostname': 'controller-2'},
+                         mock_print.call_args[0][0])

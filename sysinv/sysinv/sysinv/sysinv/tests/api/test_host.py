@@ -14,10 +14,12 @@ import datetime
 import mock
 import requests
 import webtest.app
+import wsme
 from six.moves import http_client
 
 from oslo_utils import uuidutils
 from sysinv.common import constants
+from sysinv.common import utils as cutils
 from sysinv.common import device
 from sysinv.common import helper
 from sysinv.common import kubernetes
@@ -25,6 +27,7 @@ from sysinv.common.usm_service import UsmUpgrade
 
 from cephclient import wrapper as ceph
 
+from sysinv.api.controllers.v1 import host as host_controller
 from sysinv.tests.api import base
 from sysinv.tests.db import base as dbbase
 from sysinv.tests.db import utils as dbutils
@@ -298,6 +301,18 @@ class TestPostFirstController(TestHost):
         self._test_create_host_invalid_bm_ip_wrong_version("10.10.10.100")
 
 
+class TestControllerUnitNumber(base.FunctionalTest):
+
+    def test_controller_unit_number_from_hostname(self):
+        f = cutils.get_controller_unit_from_hostname
+        self.assertEqual(0, f('controller-0'))
+        self.assertEqual(6, f('controller-6'))
+        self.assertIsNone(f('controller-x'))
+        self.assertIsNone(f('controller-\u00b2'))
+        self.assertIsNone(f('storage-0'))
+        self.assertIsNone(f(None))
+
+
 class TestPostControllerMixin(object):
 
     def setUp(self):
@@ -325,6 +340,32 @@ class TestPostControllerMixin(object):
         result = self.get_json('/ihosts/%s' % ndict['hostname'])
         self.assertEqual(ndict['personality'], result['personality'])
         self.assertEqual(ndict['serialid'], result['serialid'])
+
+    def test_create_host_controller_1_sets_unit_number(self):
+        # The unit number is recorded in every system mode, not only on
+        # multiplex, so a duplex system converted to multiplex already has
+        # it for both controllers.
+        ndict = dbutils.post_get_test_ihost(hostname='controller-1',
+                                            mgmt_ip=None,
+                                            serialid='serial2',
+                                            bm_ip="128.224.150.194")
+        self.post_json('/ihosts', ndict,
+                       headers={'User-Agent': 'sysinv-test'})
+        host = self.dbapi.ihost_get_by_hostname('controller-1')
+        self.assertEqual(1, host.unit_number)
+
+    def test_host_list_includes_unit_number(self):
+        # 'system host-show <hostname>' resolves the host through the list
+        # API, so the field has to be part of the list response too.
+        ndict = dbutils.post_get_test_ihost(hostname='controller-1',
+                                            mgmt_ip=None,
+                                            serialid='serial2',
+                                            bm_ip="128.224.150.194")
+        self.post_json('/ihosts', ndict,
+                       headers={'User-Agent': 'sysinv-test'})
+        hosts = self.get_json('/ihosts')['ihosts']
+        listed = [h for h in hosts if h['hostname'] == 'controller-1']
+        self.assertEqual(1, listed[0]['unit_number'])
 
     def test_create_host_evaluate_apps_reapply(self):
         self.skipTest("Need to allow tests to run from UNPROVISIONED"
@@ -4590,3 +4631,87 @@ class TestHostModifyCPUMaxFrequency(TestHost):
 
         self.assertEqual(response.content_type, 'application/json')
         self.assertEqual(response.status_code, http_client.OK)
+
+
+class TestMultiplexControllerNaming(base.FunctionalTest):
+    """A new controller takes the lowest free unit number."""
+
+    def setUp(self):
+        super(TestMultiplexControllerNaming, self).setUp()
+        self.controller = host_controller.HostController()
+        p = mock.patch('sysinv.common.utils.is_multiplex_system',
+                       return_value=True)
+        p.start()
+        self.addCleanup(p.stop)
+        p = mock.patch.object(host_controller.pecan, 'request')
+        self.mock_request = p.start()
+        self.addCleanup(p.stop)
+
+    def _existing(self, *units):
+        self.mock_request.dbapi.ihost_get_by_personality.return_value = [
+            {'hostname': 'controller-%d' % u} for u in units]
+
+    def _setup(self, **requested):
+        ihost = {'personality': constants.CONTROLLER}
+        ihost.update(requested)
+        self.controller._controller_storage_node_setup(ihost)
+        return ihost
+
+    def test_next_number_when_numbers_are_dense(self):
+        self._existing(0, 1, 2)
+        ihost = self._setup()
+        self.assertEqual('controller-3', ihost['hostname'])
+        self.assertEqual(3, ihost['unit_number'])
+
+    def test_a_deleted_number_is_reused(self):
+        # controller-2 was deleted, controller-3 is still there.
+        self._existing(0, 1, 3)
+        ihost = self._setup()
+        self.assertEqual('controller-2', ihost['hostname'])
+        self.assertEqual(2, ihost['unit_number'])
+
+    def test_lowest_of_several_gaps_is_taken(self):
+        self._existing(0, 1, 4, 6)
+        ihost = self._setup()
+        self.assertEqual('controller-2', ihost['hostname'])
+
+    def test_number_beyond_seven_is_accepted(self):
+        self._existing(*range(0, 8))
+        ihost = self._setup()
+        self.assertEqual('controller-8', ihost['hostname'])
+        self.assertEqual(8, ihost['unit_number'])
+
+    def test_requested_name_that_is_not_the_lowest_free_is_rejected(self):
+        self._existing(0, 1, 3)
+        exc = self.assertRaises(wsme.exc.ClientSideError, self._setup,
+                                hostname='controller-4')
+        self.assertIn('lowest free unit number', str(exc))
+        self.assertIn('controller-2', str(exc))
+
+    def test_requested_name_that_is_the_lowest_free_is_accepted(self):
+        self._existing(0, 1, 3)
+        ihost = self._setup(hostname='controller-2')
+        self.assertEqual('controller-2', ihost['hostname'])
+
+    def test_name_left_over_on_the_record_is_not_a_request(self):
+        # On the patch path ihost_patch carries the stored name; only a
+        # hostname in the delta was asked for by the user.
+        self._existing(0, 1, 3)
+        hostupdate = mock.Mock(delta=['personality'],
+                               ihost_patch={'personality':
+                                            constants.CONTROLLER,
+                                            'hostname': 'old-name'})
+        self.controller._controller_storage_node_setup(
+            hostupdate.ihost_patch, hostupdate)
+        hostupdate.ihost_val_update.assert_any_call(
+            {'hostname': 'controller-2', 'unit_number': 2})
+
+    def test_name_in_the_delta_is_checked(self):
+        self._existing(0, 1, 3)
+        hostupdate = mock.Mock(delta=['personality', 'hostname'],
+                               ihost_patch={'personality':
+                                            constants.CONTROLLER,
+                                            'hostname': 'controller-4'})
+        self.assertRaises(wsme.exc.ClientSideError,
+                          self.controller._controller_storage_node_setup,
+                          hostupdate.ihost_patch, hostupdate)

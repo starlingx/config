@@ -1,5 +1,5 @@
 #
-# Copyright (c) 2013-2016 Wind River Systems, Inc.
+# Copyright (c) 2013-2016, 2026 Wind River Systems, Inc.
 #
 # SPDX-License-Identifier: Apache-2.0
 #
@@ -8,7 +8,6 @@
 # All Rights Reserved.
 #
 
-from cgtsclient.common import constants
 from cgtsclient.common import utils
 from cgtsclient import exc
 from cgtsclient.v1 import ihost as ihost_utils
@@ -34,11 +33,7 @@ def _print_ceph_mon_list(cc):
 
 @utils.arg('controller',
            metavar='<controller>',
-           choices=[constants.CONTROLLER_0_HOSTNAME,
-                    constants.CONTROLLER_1_HOSTNAME],
-           help='Specify controller host name <%s | %s> ' % (
-                   constants.CONTROLLER_0_HOSTNAME,
-                   constants.CONTROLLER_1_HOSTNAME))
+           help='Specify the controller host name, controller-<number>')
 @utils.arg('attributes',
            metavar='<path=value>',
            nargs='+',

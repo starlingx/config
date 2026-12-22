@@ -403,6 +403,25 @@ class InterfacePuppet(base.BasePuppet):
             field = self._get_addrpool_gateway_field(host.personality, nw_type)
             for addrpool in addrpools:
                 gateway = getattr(addrpool, field)
+                # A multiplex controller beyond the Service Manager pair has
+                # no OAM interface, so it never gets the OAM default route the
+                # SM pair relies on to reach off-link destinations (notably
+                # the Kubernetes service VIP). Without a default route the
+                # node's CNI cannot reach the apiserver service IP and the
+                # host stays NotReady. The management network is present on
+                # every controller and carries the apiserver endpoints, so use
+                # it to provide the default route. Management is link-scoped
+                # with no router, so the route goes via the active
+                # controller and any configured gateway is not used
+                # for these hosts.
+                if nw_type == constants.NETWORK_TYPE_MGMT \
+                        and host.personality == constants.CONTROLLER \
+                        and utils.is_multiplex_system(self.dbapi) \
+                        and not utils.is_sm_managed_controller(host):
+                    # The default route goes via the active controller.
+                    # Its management floating address follows a swact, as it
+                    # does for workers.
+                    gateway = addrpool.floating_address
                 if gateway:
                     gateway_index[addrpool.uuid] = gateway
             if gateway_index:
@@ -1855,12 +1874,13 @@ def generate_unassigned_pxeboot_intf_config(context, config, db_api,
             # overridden if there is a specific network type configuration, otherwise
             # it will act as the parent device for the aliases
             mgmt_intf.networktypelist.append(constants.NETWORK_TYPE_PXEBOOT)
+            # Every controller holds a pxeboot address under its own name,
+            # so name it after the host rather than branching on the pair.
+            # controller-0 and controller-1 resolve exactly as before; a
+            # multiplex system's controller-2 and up now resolve too.
             address_name = None
-            if context['hostname'] == constants.CONTROLLER_0_HOSTNAME:
-                address_name = utils.format_address_name(constants.CONTROLLER_0_HOSTNAME,
-                                                         constants.NETWORK_TYPE_PXEBOOT)
-            elif context['hostname'] == constants.CONTROLLER_1_HOSTNAME:
-                address_name = utils.format_address_name(constants.CONTROLLER_1_HOSTNAME,
+            if context['personality'] == constants.CONTROLLER:
+                address_name = utils.format_address_name(context['hostname'],
                                                          constants.NETWORK_TYPE_PXEBOOT)
             address = None
             if address_name:

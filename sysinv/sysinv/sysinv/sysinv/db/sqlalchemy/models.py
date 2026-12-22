@@ -262,6 +262,10 @@ class ihost(Base):
                           ForeignKey('i_system.id', ondelete='CASCADE'))
     peer_id = Column(Integer,
                      ForeignKey('peers.id'))
+    # Controller unit number (controller-N -> N): immutable once set and
+    # unique, so it can be reused only after the host is deleted. NULL for
+    # non-controllers.
+    unit_number = Column(Integer, unique=True)
 
     system = relationship("isystem", lazy="selectin", join_depth=1)
 
