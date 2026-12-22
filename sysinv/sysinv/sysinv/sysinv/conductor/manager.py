@@ -2805,6 +2805,9 @@ class ConductorManager(service.PeriodicService):
                      "Skipping manifest generation" % host.hostname)
 
         self._allocate_addresses_for_host(context, host)
+        if (cutils.is_multiplex_system(self.dbapi) and
+                host.invprovision != constants.PROVISIONED):
+            self._update_kube_apiserver_load_balancer(context)
         # Set up the PXE config file for this host so it can run the installer
         self._update_pxe_config(host)
 
@@ -2843,6 +2846,35 @@ class ConductorManager(service.PeriodicService):
             # Update sysinv and keystone endpoints before the reboot
             openstack_config_endpoints.run_endpoint_config(self._puppet,
                                                            self._openstack)
+
+    def _update_kube_apiserver_load_balancer(self, context):
+        """Add a new multiplex controller to the kube-apiserver backends.
+
+        haproxy.cfg is written when a Service Manager controller unlocks, so
+        a controller added later is not a backend until HAProxy is
+        reconfigured. Only the unlocked and enabled Service Manager
+        controllers are targeted; the others write the current list on their
+        own unlock.
+        """
+        hosts = [h for h in self.dbapi.ihost_get_by_personality(
+                     constants.CONTROLLER)
+                 if cutils.is_sm_managed_controller(h) and
+                 h.administrative == constants.ADMIN_UNLOCKED and
+                 h.operational == constants.OPERATIONAL_ENABLED]
+        if not hosts:
+            return
+        personalities = [constants.CONTROLLER]
+        host_uuids = [h.uuid for h in hosts]
+        LOG.info("Updating the kube-apiserver backends on %s" %
+                 [h.hostname for h in hosts])
+        config_uuid = self._config_update_hosts(
+            context, personalities, host_uuids=host_uuids)
+        config_dict = {
+            'personalities': personalities,
+            'host_uuids': host_uuids,
+            'classes': ['platform::haproxy::runtime'],
+        }
+        self._config_apply_runtime_manifest(context, config_uuid, config_dict)
 
     def _ceph_mon_create(self, host):
         if not StorageBackendConfig.has_backend(
