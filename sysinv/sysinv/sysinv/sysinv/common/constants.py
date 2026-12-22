@@ -1940,6 +1940,9 @@ SYSTEM_MODE_DUPLEX = "duplex"
 SYSTEM_MODE_SIMPLEX = "simplex"
 SYSTEM_MODE_DUPLEX_DIRECT = "duplex-direct"
 SYSTEM_MODE_MULTIPLEX = "multiplex"
+# Fewest provisioned controllers a multiplex system runs with before the
+# conductor raises the multiplex controller count alarm.
+MULTIPLEX_MIN_CONTROLLERS = 3
 
 # System Security Profiles
 SYSTEM_SECURITY_PROFILE_STANDARD = "standard"

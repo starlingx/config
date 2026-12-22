@@ -10055,6 +10055,53 @@ class ConductorManager(service.PeriodicService):
 
     @periodic_task.periodic_task(
         spacing=CONF.conductor_periodic_task_intervals.etcd_cluster_health)
+    def _audit_multiplex_controller_count(self, context):
+        """Alarm while a multiplex system is below its controller minimum.
+
+        Raised when fewer than MULTIPLEX_MIN_CONTROLLERS controllers are
+        provisioned, for example after a host-delete, and cleared once the
+        count is back at the minimum. A controller that is added but not yet
+        installed and unlocked does not count.
+        """
+        if not cutils.is_initial_config_complete():
+            return
+        system = self.dbapi.isystem_get_one()
+        if system.system_mode != constants.SYSTEM_MODE_MULTIPLEX:
+            return
+
+        alarm_id = fm_constants.FM_ALARM_ID_MULTIPLEX_CONTROLLERS_BELOW_MINIMUM
+        entity_instance_id = "%s=%s" % (fm_constants.FM_ENTITY_TYPE_SYSTEM,
+                                        system.uuid)
+        provisioned = sorted(
+            h.hostname for h in cutils.get_provisioned_controllers(self.dbapi))
+        count = len(provisioned)
+        if count >= constants.MULTIPLEX_MIN_CONTROLLERS:
+            self.fm_api.clear_fault(alarm_id, entity_instance_id)
+            return
+        if self.fm_api.get_fault(alarm_id, entity_instance_id):
+            return
+
+        reason = ("Multiplex system has fewer controllers than the minimum "
+                  "of %d." % constants.MULTIPLEX_MIN_CONTROLLERS)
+        # Name the controllers counted, so a log reader can see which ones
+        # were not provisioned.
+        LOG.warning("%s Provisioned controllers (%d): %s", reason, count,
+                    ", ".join(provisioned) or "none")
+        self.fm_api.set_fault(fm_api.Fault(
+            alarm_id=alarm_id,
+            alarm_state=fm_constants.FM_ALARM_STATE_SET,
+            entity_type_id=fm_constants.FM_ENTITY_TYPE_SYSTEM,
+            entity_instance_id=entity_instance_id,
+            severity=fm_constants.FM_ALARM_SEVERITY_MAJOR,
+            reason_text=reason,
+            alarm_type=fm_constants.FM_ALARM_TYPE_7,
+            probable_cause=fm_constants.ALARM_PROBABLE_CAUSE_7,
+            proposed_repair_action=("Add and unlock a controller to replace "
+                                    "the deleted one."),
+            service_affecting=True))
+
+    @periodic_task.periodic_task(
+        spacing=CONF.conductor_periodic_task_intervals.etcd_cluster_health)
     def _audit_etcd_cluster_health(self, context):
         """Audit the etcd cluster and alarm when it is degraded.
 
