@@ -2999,6 +2999,17 @@ def is_multiplex_system(dbapi):
     return system.system_mode == constants.SYSTEM_MODE_MULTIPLEX
 
 
+def get_provisioned_controllers(dbapi):
+    """Return the provisioned controllers.
+
+    A controller that was added but not yet installed and unlocked has no
+    etcd member, so the etcd health checks, the alarm audit and the
+    multiplex lock guard all count only provisioned controllers.
+    """
+    return [h for h in dbapi.ihost_get_by_personality(constants.CONTROLLER)
+            if h['invprovision'] == constants.PROVISIONED]
+
+
 def is_valid_controller_hostname(dbapi, hostname):
     """Return True if the system accepts this controller hostname.
 

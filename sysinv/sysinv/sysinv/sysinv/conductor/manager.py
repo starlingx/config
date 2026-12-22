@@ -10074,8 +10074,11 @@ class ConductorManager(service.PeriodicService):
             # absent by design, so a floating member failure still alarms.
             registered_only = self._etcd_fixed_members_absent()
             system = self.dbapi.isystem_get_one()
+            controller_count = len(
+                self.dbapi.ihost_get_by_personality(constants.CONTROLLER))
             healthy, total, unhealthy = etcd.get_cluster_health(
-                system_mode=None if registered_only else system.system_mode)
+                system_mode=None if registered_only else system.system_mode,
+                controller_count=controller_count)
         except Exception as e:
             LOG.warning("etcd cluster health audit failed: %s", e)
             return
@@ -10237,6 +10240,10 @@ class ConductorManager(service.PeriodicService):
         kube-apiserver runs with is compared with the voters, and the
         controllers that differ are updated.
         """
+        # Multiplex has its own audit, _reconcile_kube_apiserver_etcd_servers.
+        if cutils.is_multiplex_system(self.dbapi):
+            return
+
         # The conversion playbook points kube-apiserver at the loopback
         # until controller-0 is unlocked, when its unit address comes up.
         if cutils.is_simplex_to_duplex_migration(self.dbapi):
@@ -10292,6 +10299,193 @@ class ConductorManager(service.PeriodicService):
                 'platform::kubernetes::master::change_apiserver_parameters'],
         }
         self._config_apply_runtime_manifest(context, config_uuid, config_dict)
+
+    def _remove_stale_fixed_etcd_member(self, members, controllers):
+        """Remove one fixed member whose controller is no longer in the
+        inventory. Return True if a member was removed.
+
+        system host-delete removes the controller but not its etcd member,
+        which stays registered as an unreachable voter: it still counts
+        towards quorum, and the next controller registered under the same
+        unit number cannot join, because it would start with an empty data
+        directory under the old member's identity.
+
+        Members are matched by name (fixed-<unit number>). An unnamed member,
+        registered but never started, cannot be tied to a unit number and is
+        left alone, as are the floating member and anything not named after
+        a fixed member. Nothing is removed while any controller's unit number
+        is unknown, so a host that is only half provisioned cannot make its
+        own member look stale, and a member whose endpoint still answers is
+        kept: removing a serving voter on the strength of the inventory alone
+        would take a live member out of the cluster if the inventory were
+        ever wrong. A deleted controller is powered off or reinstalled, so
+        its member stops answering.
+        """
+        units = set()
+        for host in controllers:
+            unit = cutils.get_controller_unit_number(host)
+            if unit is None:
+                return False
+            units.add(unit)
+
+        prefix = "%s-" % etcd.ETCD_FIXED_NAME_PREFIX
+        for member in members:
+            name = member.get('name') or ''
+            suffix = name[len(prefix):] if name.startswith(prefix) else ''
+            if not suffix.isdecimal() or int(suffix) in units:
+                continue
+            client_urls = member.get('clientURLs') or []
+            if client_urls and etcd.is_endpoint_healthy(client_urls[0]):
+                LOG.info("etcd member '%s' has no controller in the "
+                         "inventory but still answers; leaving it", name)
+                continue
+            LOG.info("Removing etcd member '%s': no controller with unit "
+                     "number %s is in the inventory", name, suffix)
+            peer_urls = member.get('peerURLs') or [None]
+            etcd.remove_member(name, peer_url=peer_urls[0])
+            return True
+        return False
+
+    def _add_fixed_etcd_members_for_multiplex(self, context):
+        """Register the fixed etcd member of each configured controller.
+
+        Multiplex has no floating member: every controller runs a fixed
+        instance, so growing the control plane means registering the new
+        controller's member. Controller-0 seeds the cluster at bootstrap and
+        controller-1 is registered by the duplex path, so in practice this is
+        what brings controller-2 and up into the cluster.
+
+        One member is registered per pass. etcd permits ETCD_MAX_LEARNERS
+        learners at a time, and _reconcile_etcd_learners() promotes a learner
+        once it has caught up, so a pass that registers a member and a later
+        pass that promotes it are the two halves of adding one controller.
+
+        The member is registered as a learner and never as a voter.
+        Registration changes the quorum requirement when it happens rather
+        than when the member starts, so registering a voter that is not yet
+        serving would raise the requirement against a cluster that cannot
+        meet it.
+
+        Registration is skipped for a controller that is not yet unlocked
+        and available: its etcd is not running, so the learner could not
+        catch up, and while it is outstanding no other controller can be
+        registered (etcd allows ETCD_MAX_LEARNERS learners at a time).
+
+        On a system converted from duplex the floating member is kept until
+        fixed-2 is a voter, then removed.
+
+        :param context: request context
+        """
+        try:
+            members = etcd.get_members()
+        except Exception as e:
+            LOG.info("etcd membership not reachable yet, deferring: %s", e)
+            return
+
+        # A member left behind by a deleted controller goes first, before
+        # the learner check: a stale learner would otherwise block every
+        # later registration. One topology change per pass.
+        if self._remove_stale_fixed_etcd_member(
+                members,
+                self.dbapi.ihost_get_by_personality(constants.CONTROLLER)):
+            return
+
+        # A learner already outstanding: etcd permits only
+        # ETCD_MAX_LEARNERS at a time, so let it be promoted first.
+        if any(not etcd.is_voting_member(m) for m in members):
+            return
+
+        # A duplex system converted to multiplex still carries the floating
+        # member. It is removed only once a member past the Service Manager
+        # pair is a voter, so the cluster goes from three voters to four and
+        # back to three. Removing it first would leave two voters, which
+        # tolerate no failure, until fixed-2 is promoted.
+        if any(m.get('name') == etcd.ETCD_FLOATING_NAME for m in members):
+            if self._has_extended_fixed_voter(members):
+                LOG.info("Removing the floating etcd member '%s': a fixed "
+                         "member past the Service Manager pair is voting",
+                         etcd.ETCD_FLOATING_NAME)
+                etcd.remove_member(etcd.ETCD_FLOATING_NAME)
+                self._retire_floating_etcd_service(context)
+                # One topology change per pass.
+                return
+        elif self.dbapi.isystem_get_one().capabilities.get(
+                constants.ETCD_FLOATING_RETIREMENT_PENDING):
+            # The member is already gone (an earlier pass removed it but
+            # did not finish), so only the service is left to retire.
+            self._retire_floating_etcd_service(context)
+
+        for host in self.dbapi.ihost_get_by_personality(constants.CONTROLLER):
+            unit = cutils.get_controller_unit_number(host)
+            if unit is None:
+                continue
+
+            # Only a host that is unlocked and available is serving etcd.
+            if (host.administrative != constants.ADMIN_UNLOCKED or
+                    host.availability not in [constants.AVAILABILITY_AVAILABLE,
+                                              constants.AVAILABILITY_DEGRADED]):
+                continue
+
+            address = cutils.get_primary_address_by_name(
+                self.dbapi,
+                cutils.format_address_name(host.hostname,
+                                           constants.NETWORK_TYPE_CLUSTER_HOST),
+                constants.NETWORK_TYPE_CLUSTER_HOST)
+            if not address:
+                LOG.warning("Controller %s has no cluster-host address; "
+                            "not registering its etcd member",
+                            host.hostname)
+                continue
+
+            name = "%s-%d" % (etcd.ETCD_FIXED_NAME_PREFIX, unit)
+            url_address = cutils.format_url_address(address.address)
+            peer_url = "https://%s:%s" % (url_address, etcd.ETCD_PEER_PORT)
+
+            # The peer URL is passed as well as the name because a member
+            # registered on an earlier pass that has not started yet carries
+            # no name.
+            if etcd.member_exists(name, peer_url=peer_url):
+                continue
+
+            etcd.add_member(name, peer_url, learner=True)
+            LOG.info("Registered etcd member '%s' as a learner for %s",
+                     name, host.hostname)
+            # One per pass: the next pass promotes it and registers the next.
+            return
+
+    def _retire_floating_etcd_service(self, context):
+        """Deprovision the floating etcd service once its member is gone.
+
+        Clears the retirement flag first, so the regenerated SM hieradata
+        no longer keeps the service provisioned, then applies the runtime
+        class that deprovisions it on the Service Manager pair.
+        """
+        system = self.dbapi.isystem_get_one()
+        capabilities = dict(system.capabilities)
+        capabilities.pop(constants.ETCD_FLOATING_RETIREMENT_PENDING, None)
+        self.dbapi.isystem_update(system.uuid,
+                                  {'capabilities': capabilities})
+        personalities = [constants.CONTROLLER]
+        config_uuid = self._config_update_hosts(context, personalities)
+        config_dict = {
+            "personalities": personalities,
+            "classes": ['platform::sm::etcd_floating::retire::runtime'],
+        }
+        self._config_apply_runtime_manifest(context, config_uuid, config_dict)
+        LOG.info("Floating etcd service retirement applied")
+
+    @staticmethod
+    def _has_extended_fixed_voter(members):
+        """Return True if a fixed member numbered 2 or above is voting."""
+        prefix = '%s-' % etcd.ETCD_FIXED_NAME_PREFIX
+        for m in members:
+            name = m.get('name') or ''
+            if (name.startswith(prefix) and
+                    name[len(prefix):].isdecimal() and
+                    int(name[len(prefix):]) >= 2 and
+                    etcd.is_voting_member(m)):
+                return True
+        return False
 
     def _reconcile_etcd_learners(self):
         """Promote each etcd member that is a learner to a voting member.
@@ -10364,6 +10558,163 @@ class ConductorManager(service.PeriodicService):
             return None
         return response.get('state') if response else None
 
+    # Seconds to wait for a change_apiserver_parameters apply made by the
+    # audit to take effect before applying to the same controller again.
+    _KUBE_APISERVER_ETCD_APPLY_TIMEOUT = 600
+    # (hostname, time.monotonic()) of the audit's last such apply, or None.
+    _kube_apiserver_etcd_apply = None
+
+    def _configured_etcd_client_urls(self, controllers):
+        """Return the client URL of each given controller.
+
+        The caller passes the controllers in the inventory, so a controller
+        that has not been added contributes nothing. Of those, only the ones
+        with a cluster-host address are listed, which is also how
+        platform::kubernetes::params::etcd_endpoints is generated.
+        """
+        urls = []
+        for host in controllers:
+            address = cutils.get_primary_address_by_name(
+                self.dbapi,
+                cutils.format_address_name(
+                    host.hostname, constants.NETWORK_TYPE_CLUSTER_HOST),
+                constants.NETWORK_TYPE_CLUSTER_HOST)
+            if address is None:
+                continue
+            urls.append("https://%s:%s" % (
+                cutils.format_url_address(address.address), etcd.ETCD_PORT))
+        return sorted(urls)
+
+    @staticmethod
+    def _kube_apiserver_etcd_servers(pod):
+        """Return the sorted --etcd-servers of a kube-apiserver pod, or None."""
+        for container in (pod.spec.containers or []):
+            for arg in (container.command or []) + (container.args or []):
+                if arg.startswith('--etcd-servers='):
+                    return sorted(arg.split('=', 1)[1].split(','))
+        return None
+
+    @staticmethod
+    def _pod_ready(pod):
+        """Return True if the pod reports the Ready condition as True."""
+        for condition in ((pod.status and pod.status.conditions) or []):
+            if condition.type == 'Ready':
+                return condition.status == 'True'
+        return False
+
+    def _kubeadm_config_etcd_endpoints(self):
+        """Return the sorted etcd endpoints recorded in kubeadm-config."""
+        configmap = self._kube.kube_read_config_map(
+            'kubeadm-config', 'kube-system')
+        text = configmap.data['ClusterConfiguration']
+        # manager.py binds the ruamel loader per Debian release; on trixie
+        # there is no module-level 'yaml'.
+        if cutils.is_debian_bullseye():
+            cluster_config = yaml.safe_load(text)
+        else:
+            cluster_config = YAML(typ='safe').load(text)
+        return sorted(cluster_config['etcd']['external']['endpoints'])
+
+    def _apply_kube_apiserver_etcd_servers(self, context, host):
+        """Apply change_apiserver_parameters on one controller."""
+        personalities = [constants.CONTROLLER]
+        host_uuids = [host.uuid]
+        config_uuid = self._config_update_hosts(
+            context, personalities, host_uuids=host_uuids)
+        config_dict = {
+            'personalities': personalities,
+            'host_uuids': host_uuids,
+            'classes': [
+                'platform::kubernetes::master::change_apiserver_parameters'],
+        }
+        self._config_apply_runtime_manifest(
+            context, config_uuid, config_dict, force=True)
+
+    def _reconcile_kube_apiserver_etcd_servers(self, context):
+        """Point every kube-apiserver at the current etcd membership.
+
+        Multiplex only. A kube-apiserver gets --etcd-servers when its
+        controller is configured, so one configured before a later controller
+        joined, or before a controller was removed, keeps a stale list.
+
+        Acts only once the membership is settled: every member started and
+        voting, and the voters exactly the controllers in the inventory.
+        Anything else is a join or removal in progress, and applying then
+        would give the apiservers an endpoint that is not yet a voter.
+
+        One controller per pass, so at most one kube-apiserver restarts at a
+        time: nothing is applied while a running controller's kube-apiserver
+        is missing or not Ready, and an apply made here is not repeated on
+        the same controller until it has taken effect or timed out. Pending
+        configuration unrelated to the apiservers, for example on a locked
+        controller, does not hold this back. The active controller goes
+        last: its run also patches the kubeadm-config ConfigMap that a later
+        kubeadm join reads.
+        """
+        if not cutils.is_multiplex_system(self.dbapi):
+            return
+
+        members = etcd.get_members(endpoint=etcd.get_cluster_endpoints())
+        if not members or any(not member.get('name') or
+                              not etcd.is_voting_member(member)
+                              for member in members):
+            return
+        voters = sorted(url for member in members
+                        for url in (member.get('clientURLs') or []))
+        controllers = self.dbapi.ihost_get_by_personality(constants.CONTROLLER)
+        desired = self._configured_etcd_client_urls(controllers)
+        if voters != desired:
+            return
+
+        candidates = sorted(
+            (host for host in controllers
+             if host.administrative == constants.ADMIN_UNLOCKED and
+             host.operational == constants.OPERATIONAL_ENABLED),
+            key=lambda host: (host.uuid == self.host_uuid, host.hostname))
+        stale = []
+        for host in candidates:
+            pod = self._kube.kube_get_pod(
+                'kube-apiserver-%s' % host.hostname, 'kube-system')
+            # A missing or not-Ready kube-apiserver is restarting, or its
+            # controller has only just come up. Wait for it, so that no
+            # second apiserver is restarted meanwhile.
+            if pod is None or not self._pod_ready(pod):
+                return
+            current = self._kube_apiserver_etcd_servers(pod)
+            if current is not None and current != desired:
+                stale.append((host, current))
+
+        if stale:
+            target, current = stale[0]
+            reason = "kube-apiserver on %s uses etcd %s" % (
+                target.hostname, ','.join(current))
+        elif self._kubeadm_config_etcd_endpoints() != desired:
+            # Every apiserver is current. kubeadm-config is patched only by
+            # the active controller's run, so bring it in line on its own.
+            active = [host for host in candidates
+                      if host.uuid == self.host_uuid]
+            if not active:
+                return
+            target = active[0]
+            reason = "kubeadm-config lists stale etcd endpoints"
+        else:
+            self._kube_apiserver_etcd_apply = None
+            return
+
+        last = self._kube_apiserver_etcd_apply
+        if (last and last[0] == target.hostname and
+                time.monotonic() - last[1] <
+                self._KUBE_APISERVER_ETCD_APPLY_TIMEOUT):
+            # Applied to this controller already and not in effect yet.
+            # Applying again would restart its apiserver a second time.
+            return
+
+        LOG.info("%s, the cluster is %s; applying "
+                 "change_apiserver_parameters on %s", reason,
+                 ','.join(desired), target.hostname)
+        self._apply_kube_apiserver_etcd_servers(context, target)
+        self._kube_apiserver_etcd_apply = (target.hostname, time.monotonic())
+
     @periodic_task.periodic_task(
         spacing=CONF.conductor_periodic_task_intervals.etcd_cluster_membership)
     def _audit_etcd_cluster_membership(self, context):
@@ -10376,7 +10727,8 @@ class ConductorManager(service.PeriodicService):
           - completed, major upgrade   -> add any fixed member the
                                           activate could not, until deploy
                                           delete
-          - activate-rollback*         -> remove the fixed members
+          - activate-rollback*         -> remove the fixed members, except
+                                          on multiplex
           - no deploy in progress      -> finish a simplex-to-duplex
                                           conversion
 
@@ -10408,10 +10760,20 @@ class ConductorManager(service.PeriodicService):
                 self.add_fixed_etcd_members_for_upgrade(context)
             elif state in [constants.DEPLOY_STATE_ACTIVATE_ROLLBACK,
                            constants.DEPLOY_STATE_ACTIVATE_ROLLBACK_DONE]:
-                self._reconcile_etcd_rollback(context)
+                # Multiplex has no floating member to reduce the cluster to,
+                # so removing the fixed members would leave it without a
+                # quorum. They stay registered for the rollback.
+                if cutils.is_multiplex_system(self.dbapi):
+                    LOG.info("Multiplex has no floating etcd member; leaving "
+                             "the fixed members registered for the rollback")
+                else:
+                    self._reconcile_etcd_rollback(context)
             elif (state is None and
                     not os.path.isfile(constants.USM_UPGRADE_IN_PROGRESS)):
-                self.migrate_etcd_simplex_to_duplex(context)
+                if cutils.is_multiplex_system(self.dbapi):
+                    self._add_fixed_etcd_members_for_multiplex(context)
+                else:
+                    self.migrate_etcd_simplex_to_duplex(context)
         except Exception as e:
             # Never let a membership failure kill the audit loop. The next
             # pass retries, and _audit_etcd_cluster_health raises the alarm
@@ -10430,6 +10792,15 @@ class ConductorManager(service.PeriodicService):
                 self._sync_kube_apiserver_etcd_servers(context)
             except Exception as e:
                 LOG.warning("kube-apiserver etcd servers not synced: %s", e)
+
+        # Multiplex: once the membership has settled, bring every
+        # kube-apiserver's --etcd-servers to it.
+        if state is None:
+            try:
+                self._reconcile_kube_apiserver_etcd_servers(context)
+            except Exception as e:
+                LOG.warning("kube-apiserver etcd endpoint update deferred: "
+                            "%s", e)
 
     def _populate_app_bundle_metadata(self, tarballs_path=constants.HELM_APP_ISO_INSTALL_PATH):
         """Read metadata of all application bundles and store in the database"""

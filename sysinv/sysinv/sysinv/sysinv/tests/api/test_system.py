@@ -956,6 +956,17 @@ class TestSystemUpdateModeTransitions(TestSystem):
 
     @mock.patch('sysinv.common.utils.is_initial_config_complete',
                 return_value=True)
+    def test_duplex_to_multiplex_sets_floating_retirement_flag(
+            self, mock_init, mock_locked, mock_host):
+        self._transition(constants.TIS_AIO_BUILD,
+                         constants.SYSTEM_MODE_DUPLEX,
+                         constants.SYSTEM_MODE_MULTIPLEX)
+        system = self.dbapi.isystem_get_one()
+        self.assertTrue(system.capabilities.get(
+            constants.ETCD_FLOATING_RETIREMENT_PENDING))
+
+    @mock.patch('sysinv.common.utils.is_initial_config_complete',
+                return_value=True)
     def test_std_duplex_to_multiplex_allowed(self, mock_init, mock_locked,
                                              mock_host):
         self._transition(constants.TIS_STD_BUILD,

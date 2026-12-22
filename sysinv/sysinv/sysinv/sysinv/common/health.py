@@ -220,9 +220,11 @@ class Health(object):
         from sysinv.common import etcd as etcd_utils
 
         system_mode = self._dbapi.isystem_get_one().system_mode
+        controller_count = len(utils.get_provisioned_controllers(self._dbapi))
         try:
             healthy, total, unhealthy = etcd_utils.get_cluster_health(
-                system_mode=system_mode)
+                system_mode=system_mode,
+                controller_count=controller_count)
         except Exception as e:
             # An unreachable cluster cannot be shown to be healthy, so the
             # gate closes rather than passing on the absence of an answer.

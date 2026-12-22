@@ -10,6 +10,7 @@ Tests for the etcd utilities.
 
 import socket
 import mock
+import tempfile
 from collections import OrderedDict
 from subprocess import TimeoutExpired
 
@@ -422,6 +423,42 @@ class TestEtcdClusterHealth(base.TestCase):
         self.assertEqual(3, total)
         self.assertEqual(['1 member(s) not registered'], degraded)
 
+    @mock.patch.object(etcd, 'is_endpoint_healthy',
+                       side_effect=lambda url: False)
+    @mock.patch.object(etcd, 'get_members')
+    def test_cluster_health_counts_a_stale_voter(self, mock_members,
+                                                 mock_health):
+        # Two controllers configured, but a third voter is still
+        # registered and unreachable: it counts towards quorum, so the
+        # cluster is 2/3, not 2/2.
+        members = [self._member('fixed-0'), self._member('fixed-1'),
+                   self._member('fixed-2')]
+        members[2]['clientURLs'] = ['https://192.168.206.4:2379']
+        mock_members.return_value = members
+        mock_health.side_effect = (
+            lambda url: url != 'https://192.168.206.4:2379')
+        healthy, total, degraded = etcd.get_cluster_health(
+            system_mode=constants.SYSTEM_MODE_MULTIPLEX,
+            controller_count=2)
+        self.assertEqual(2, healthy)
+        self.assertEqual(3, total)
+        self.assertEqual(['fixed-2'], degraded)
+
+    @mock.patch.object(etcd, 'is_endpoint_healthy', return_value=True)
+    @mock.patch.object(etcd, 'get_members')
+    def test_cluster_health_learner_not_counted_as_a_voter(
+            self, mock_members, _health):
+        # A learner joining does not raise the total above the
+        # configured size.
+        mock_members.return_value = [
+            self._member('fixed-0'), self._member('fixed-1'),
+            self._member('fixed-2', is_learner=True)]
+        healthy, total, degraded = etcd.get_cluster_health(
+            system_mode=constants.SYSTEM_MODE_MULTIPLEX,
+            controller_count=3)
+        self.assertEqual(2, healthy)
+        self.assertEqual(3, total)
+
     @mock.patch.object(etcd, 'is_endpoint_healthy', return_value=False)
     @mock.patch.object(etcd, 'get_members')
     def test_cluster_health_unreachable_members(self, mock_members, _health):
@@ -457,6 +494,23 @@ class TestEtcdClusterHealth(base.TestCase):
         self.assertEqual(1, healthy)
         self.assertEqual(1, total)
         self.assertEqual([], degraded)
+
+    @mock.patch.object(etcd, 'is_endpoint_healthy')
+    @mock.patch.object(etcd, 'get_members')
+    def test_cluster_health_simplex_keeps_its_size_with_two_voters(
+            self, mock_members, mock_health):
+        # Only multiplex raises the total to the registered voters; simplex
+        # still reports against its configured size of one.
+        members = [self._member('fixed-0'), self._member('controller')]
+        members[1]['clientURLs'] = ['https://192.168.206.1:2379']
+        mock_members.return_value = members
+        mock_health.side_effect = (
+            lambda url: url != 'https://192.168.206.1:2379')
+        healthy, total, degraded = etcd.get_cluster_health(
+            system_mode=constants.SYSTEM_MODE_SIMPLEX)
+        self.assertEqual(1, healthy)
+        self.assertEqual(1, total)
+        self.assertEqual(['controller'], degraded)
 
     @mock.patch.object(etcd, 'get_members', return_value=[])
     def test_cluster_health_no_members(self, _members):
@@ -855,6 +909,41 @@ class EtcdEndpointResolutionTestCase(base.TestCase):
             endpoints = etcd.get_cluster_endpoints()
         self.assertEqual('https://192.168.206.1:2379', endpoints)
 
+    def test_cluster_endpoints_include_multiplex_controllers(self):
+        # With controller-0 and controller-1 both down, the members on
+        # controller-2 and up must still be reachable.
+        with mock.patch.object(etcd, '_resolve_name',
+                               side_effect=lambda n: {
+                                   'controller-cluster-host': '192.168.206.1',
+                                   'controller-0-cluster-host': '192.168.206.2',
+                                   'controller-1-cluster-host': '192.168.206.3',
+                                   'controller-2-cluster-host': '192.168.206.4',
+                               }.get(n)), \
+                mock.patch.object(etcd, '_controller_hostnames_in_hosts_file',
+                                  return_value=['controller-0',
+                                                'controller-1',
+                                                'controller-2']):
+            endpoints = etcd.get_cluster_endpoints()
+        self.assertEqual('https://192.168.206.1:2379,'
+                         'https://192.168.206.2:2379,'
+                         'https://192.168.206.3:2379,'
+                         'https://192.168.206.4:2379', endpoints)
+
+    def test_controller_hostnames_come_from_the_hosts_file_without_a_limit(self):
+        # No fixed list and no upper bound: any controller-<number> with a
+        # cluster-host entry is a member, and unit numbers may have gaps.
+        hosts = ('127.0.0.1 localhost\n'
+                 '192.168.206.2 controller-0-cluster-host\n'
+                 '192.168.206.9 controller-9-cluster-host\n'
+                 '192.168.206.4 controller-2-cluster-host # comment\n'
+                 '192.168.206.7 compute-0-cluster-host\n')
+        with tempfile.NamedTemporaryFile('w', suffix='.hosts') as hosts_file:
+            hosts_file.write(hosts)
+            hosts_file.flush()
+            names = etcd._controller_hostnames_in_hosts_file(hosts_file.name)
+        self.assertEqual(['controller-0', 'controller-2', 'controller-9'],
+                         names)
+
     def test_member_exists_finds_an_unstarted_learner_by_peer_url(self):
         # A registered member that has not started carries no name.
         members = [{'ID': 1, 'name': '',
@@ -872,11 +961,36 @@ class TestEtcdClusterEndpoints(base.TestCase):
     Covers:
       - all three endpoints are returned, fixed-0 first
       - a controller that is not in the inventory yet is left out
+      - multiplex: one endpoint per controller, no floating endpoint
     """
 
     @staticmethod
     def _addr(value):
         return mock.Mock(address=value)
+
+    @mock.patch('sysinv.common.utils.is_multiplex_system',
+                return_value=True)
+    @mock.patch('sysinv.common.utils.get_primary_address_by_name')
+    def test_multiplex_lists_every_controller_and_no_floating(
+            self, mock_address, mock_multiplex):
+        # Multiplex has no floating member, and every controller in the
+        # inventory runs a fixed member. controller-3 has no address yet.
+        dbapi = mock.Mock()
+        dbapi.ihost_get_by_personality.return_value = [
+            mock.Mock(hostname='controller-%d' % n) for n in range(4)]
+        mock_address.side_effect = [
+            self._addr('192.168.206.2'),
+            self._addr('192.168.206.3'),
+            self._addr('192.168.206.4'),
+            exception.AddressNotFoundByName(
+                name='controller-3-cluster-host'),
+        ]
+
+        self.assertEqual(
+            ['https://192.168.206.2:2379',
+             'https://192.168.206.3:2379',
+             'https://192.168.206.4:2379'],
+            etcd.get_cluster_endpoints_from_db(dbapi))
 
     @mock.patch('sysinv.common.utils.get_primary_address_by_name')
     def test_every_endpoint_is_returned(self, mock_address):

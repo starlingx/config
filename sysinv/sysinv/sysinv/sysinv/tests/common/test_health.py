@@ -503,6 +503,25 @@ class TestEtcdClusterHealthCheck(dbbase.BaseHostTestCase):
         self.assertEqual([], unhealthy)
 
     @mock.patch('sysinv.common.etcd.get_cluster_health')
+    def test_the_controller_count_is_passed(self, mock_health):
+        # Multiplex sizes the cluster by the provisioned controllers: one that
+        # was just added has no etcd member yet.
+        self._mock_system_mode(constants.SYSTEM_MODE_MULTIPLEX)
+        mock_health.return_value = (3, 3, [])
+        for unit in (0, 1, 2):
+            self._create_test_host(personality=constants.CONTROLLER,
+                                   unit=unit,
+                                   invprovision=constants.PROVISIONED)
+        self._create_test_host(personality=constants.CONTROLLER, unit=3,
+                               invprovision=constants.UNPROVISIONED)
+
+        self.health._check_etcd_cluster_health()
+
+        mock_health.assert_called_once_with(
+            system_mode=constants.SYSTEM_MODE_MULTIPLEX,
+            controller_count=3)
+
+    @mock.patch('sysinv.common.etcd.get_cluster_health')
     def test_unreachable_member_fails_the_gate(self, mock_health):
         self._mock_system_mode(constants.SYSTEM_MODE_DUPLEX)
         mock_health.return_value = (2, 3, ['fixed-1'])

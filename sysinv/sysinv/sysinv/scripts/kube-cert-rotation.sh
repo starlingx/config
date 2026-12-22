@@ -583,9 +583,10 @@ fi
 # belongs to, which is the property that makes per-member certificates worth
 # having in the first place.
 if [ ${ERR} -eq 0 ]; then
-    if [ "$(hostname)" == "controller-0" ]; then
-        local_fixed_name="fixed-0"
-    else
+    # The member is named after the controller's unit number, which is the
+    # hostname suffix: controller-2 runs fixed-2 on multiplex.
+    local_fixed_name="fixed-$(hostname | sed -n 's/^controller-\([0-9]\+\)$/\1/p')"
+    if [ "${local_fixed_name}" == "fixed-" ]; then
         local_fixed_name="fixed-1"
     fi
 

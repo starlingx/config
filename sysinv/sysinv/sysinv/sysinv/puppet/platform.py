@@ -535,11 +535,15 @@ class PlatformPuppet(base.BasePuppet):
         multicast_address = self._get_address_by_name(
             constants.SM_MULTICAST_MGMT_IP_NAME,
             constants.NETWORK_TYPE_MULTICAST)
+        system = self._get_system()
         return {
             'platform::sm::params::mgmt_ip_multicast':
                 multicast_address.address,
             'platform::sm::params::cluster_host_ip_multicast':
                 multicast_address.address,
+            'platform::sm::params::etcd_floating_retirement_pending':
+                bool(system.capabilities.get(
+                    constants.ETCD_FLOATING_RETIREMENT_PENDING)),
         }
 
     def _get_host_platform_config(self, host, config_uuid):

@@ -16944,6 +16944,9 @@ class EtcdApiserverServersSyncTestCase(base.DbTestCase):
             'migration': mock.patch(
                 'sysinv.common.utils.is_simplex_to_duplex_migration',
                 return_value=False),
+            'multiplex': mock.patch(
+                'sysinv.common.utils.is_multiplex_system',
+                return_value=False),
             'update': mock.patch.object(self.service, '_config_update_hosts',
                                         return_value='uuid'),
             'apply': mock.patch.object(self.service,
@@ -17102,6 +17105,14 @@ class EtcdApiserverServersSyncTestCase(base.DbTestCase):
         self.mocks['members'].assert_not_called()
         self.mocks['apply'].assert_not_called()
 
+    def test_multiplex_is_left_to_its_own_audit(self):
+        self.mocks['multiplex'].return_value = True
+
+        self._sync()
+
+        self.mocks['members'].assert_not_called()
+        self.mocks['apply'].assert_not_called()
+
     def test_nothing_is_done_without_membership(self):
         self.mocks['members'].return_value = []
 
@@ -17187,6 +17198,46 @@ class EtcdMembershipAuditGuardTestCase(base.DbTestCase):
 
         mock_reconcile.assert_called_once()
 
+    @mock.patch.object(manager.ConductorManager, '_reconcile_etcd_learners')
+    @mock.patch.object(manager.ConductorManager, '_reconcile_etcd_rollback')
+    @mock.patch.object(manager.ConductorManager, '_upgrade_in_progress')
+    @mock.patch.object(manager.ConductorManager,
+                       '_etcd_membership_audit_allowed', return_value=True)
+    @mock.patch('sysinv.common.utils.is_multiplex_system',
+                return_value=True)
+    @mock.patch('sysinv.common.utils.is_aio_simplex_system',
+                return_value=False)
+    def test_rollback_keeps_the_fixed_members_on_multiplex(
+            self, mock_simplex, mock_multiplex, mock_allowed, mock_upgrade,
+            mock_rollback, mock_reconcile):
+        # Multiplex has no floating member, so removing the fixed members
+        # would leave the cluster without a quorum.
+        for state in (constants.DEPLOY_STATE_ACTIVATE_ROLLBACK,
+                      constants.DEPLOY_STATE_ACTIVATE_ROLLBACK_DONE):
+            mock_upgrade.return_value = mock.Mock(state=state)
+            self.service._audit_etcd_cluster_membership(self.context)
+
+        mock_rollback.assert_not_called()
+
+    @mock.patch.object(manager.ConductorManager, '_reconcile_etcd_learners')
+    @mock.patch.object(manager.ConductorManager, '_reconcile_etcd_rollback')
+    @mock.patch.object(manager.ConductorManager, '_upgrade_in_progress')
+    @mock.patch.object(manager.ConductorManager,
+                       '_etcd_membership_audit_allowed', return_value=True)
+    @mock.patch('sysinv.common.utils.is_multiplex_system',
+                return_value=False)
+    @mock.patch('sysinv.common.utils.is_aio_simplex_system',
+                return_value=False)
+    def test_rollback_removes_the_fixed_members_on_duplex(
+            self, mock_simplex, mock_multiplex, mock_allowed, mock_upgrade,
+            mock_rollback, mock_reconcile):
+        mock_upgrade.return_value = mock.Mock(
+            state=constants.DEPLOY_STATE_ACTIVATE_ROLLBACK)
+
+        self.service._audit_etcd_cluster_membership(self.context)
+
+        mock_rollback.assert_called_once_with(self.context)
+
     def _dispatch(self, state, upgrade_flag):
         present = {constants.USM_UPGRADE_IN_PROGRESS} if upgrade_flag else set()
         with mock.patch.object(manager.ConductorManager,
@@ -17240,6 +17291,8 @@ class EtcdMembershipAuditGuardTestCase(base.DbTestCase):
                                   '_etcd_membership_audit_allowed',
                                   return_value=True), \
                 mock.patch('sysinv.common.utils.is_aio_simplex_system',
+                           return_value=False), \
+                mock.patch('sysinv.common.utils.is_multiplex_system',
                            return_value=False), \
                 mock.patch('sysinv.common.usm_service.get_platform_upgrade',
                            side_effect=exception.NotFound()), \
@@ -17557,7 +17610,8 @@ class EtcdUpgradeHostPhaseTestCase(base.DbTestCase):
 
         mock_health = self._run_health_audit((1, 1, []))
 
-        mock_health.assert_called_once_with(system_mode=None)
+        mock_health.assert_called_once_with(system_mode=None,
+                                            controller_count=0)
         self.service.fm_api.clear_fault.assert_called_once()
         self.service.fm_api.set_fault.assert_not_called()
 
@@ -17586,7 +17640,7 @@ class EtcdUpgradeHostPhaseTestCase(base.DbTestCase):
         mock_health = self._run_health_audit((2, 3, ['fixed-1']))
 
         mock_health.assert_called_once_with(
-            system_mode=constants.SYSTEM_MODE_DUPLEX)
+            system_mode=constants.SYSTEM_MODE_DUPLEX, controller_count=0)
         self.assertEqual(['etcd cluster degraded: 2/3 healthy voting members '
                           '(degraded: fixed-1)'], self._alarm_reasons())
 
@@ -17934,3 +17988,512 @@ class DrbdResizeGuardrailsTestCase(base.DbTestCase):
         self._check_drbd_resource(constants.DRBD_PLATFORM, 'drbd2',
                                   'platform-lv', 'drbd-platform',
                                   standby_host=mock.Mock())
+
+
+class EtcdMultiplexFloatingRetirementTestCase(base.DbTestCase):
+    """Order of floating-member removal on a converted multiplex system.
+
+    The floating member is removed only after a member past the Service
+    Manager pair is voting, so quorum never drops to two voters.
+    """
+
+    def setUp(self):
+        super(EtcdMultiplexFloatingRetirementTestCase, self).setUp()
+        self.service = manager.ConductorManager('test-host', 'test-topic')
+        self.service.dbapi = self.dbapi
+        self.context = context.get_admin_context()
+        utils.create_test_isystem(system_mode=constants.SYSTEM_MODE_MULTIPLEX)
+        for name in ('_config_update_hosts', '_config_apply_runtime_manifest'):
+            p = mock.patch.object(manager.ConductorManager, name)
+            p.start()
+            self.addCleanup(p.stop)
+        # Only controller-2 is in this inventory; stale-member removal is
+        # covered by EtcdMultiplexStaleMemberTestCase.
+        p = mock.patch.object(manager.ConductorManager,
+                              '_remove_stale_fixed_etcd_member',
+                              return_value=False)
+        p.start()
+        self.addCleanup(p.stop)
+        utils.create_test_ihost(
+            hostname='controller-2', personality=constants.CONTROLLER,
+            administrative=constants.ADMIN_UNLOCKED,
+            availability=constants.AVAILABILITY_AVAILABLE,
+            mgmt_mac='00:11:22:33:44:57', mgmt_ip='192.168.204.5')
+        p = mock.patch('sysinv.common.utils.get_primary_address_by_name',
+                       return_value=mock.Mock(address='192.168.206.4'))
+        p.start()
+        self.addCleanup(p.stop)
+
+    @staticmethod
+    def _member(name, address, is_learner=False):
+        return {'ID': 1234, 'name': name,
+                'peerURLs': ['https://%s:2380' % address],
+                'clientURLs': ['https://%s:2379' % address],
+                'isLearner': is_learner}
+
+    @mock.patch('sysinv.common.etcd.member_exists', return_value=False)
+    @mock.patch('sysinv.common.etcd.add_member')
+    @mock.patch('sysinv.common.etcd.remove_member')
+    @mock.patch('sysinv.common.etcd.get_members')
+    def test_floating_kept_while_fixed_2_is_registered(
+            self, mock_members, mock_remove, mock_add, mock_exists):
+        mock_members.return_value = [
+            self._member('fixed-0', '192.168.206.2'),
+            self._member('fixed-1', '192.168.206.3'),
+            self._member(etcd.ETCD_FLOATING_NAME, '192.168.206.1')]
+
+        self.service._add_fixed_etcd_members_for_multiplex(self.context)
+
+        mock_remove.assert_not_called()
+        mock_add.assert_called_once_with(
+            'fixed-2', 'https://192.168.206.4:2380', learner=True)
+
+    @mock.patch('sysinv.common.etcd.add_member')
+    @mock.patch('sysinv.common.etcd.remove_member')
+    @mock.patch('sysinv.common.etcd.get_members')
+    def test_floating_kept_while_fixed_2_is_a_learner(
+            self, mock_members, mock_remove, mock_add):
+        mock_members.return_value = [
+            self._member('fixed-0', '192.168.206.2'),
+            self._member('fixed-1', '192.168.206.3'),
+            self._member(etcd.ETCD_FLOATING_NAME, '192.168.206.1'),
+            self._member('fixed-2', '192.168.206.4', is_learner=True)]
+
+        self.service._add_fixed_etcd_members_for_multiplex(self.context)
+
+        mock_remove.assert_not_called()
+        mock_add.assert_not_called()
+
+    @mock.patch('sysinv.common.etcd.add_member')
+    @mock.patch('sysinv.common.etcd.remove_member')
+    @mock.patch('sysinv.common.etcd.get_members')
+    def test_floating_removed_once_fixed_2_votes(
+            self, mock_members, mock_remove, mock_add):
+        mock_members.return_value = [
+            self._member('fixed-0', '192.168.206.2'),
+            self._member('fixed-1', '192.168.206.3'),
+            self._member(etcd.ETCD_FLOATING_NAME, '192.168.206.1'),
+            self._member('fixed-2', '192.168.206.4')]
+
+        self.service._add_fixed_etcd_members_for_multiplex(self.context)
+
+        mock_remove.assert_called_once_with(etcd.ETCD_FLOATING_NAME)
+        mock_add.assert_not_called()
+
+    @mock.patch.object(manager.ConductorManager,
+                       '_retire_floating_etcd_service')
+    @mock.patch('sysinv.common.etcd.add_member')
+    @mock.patch('sysinv.common.etcd.remove_member')
+    @mock.patch('sysinv.common.etcd.get_members')
+    def test_service_retired_after_floating_member_removed(
+            self, mock_members, mock_remove, mock_add, mock_retire):
+        mock_members.return_value = [
+            self._member('fixed-0', '192.168.206.2'),
+            self._member('fixed-1', '192.168.206.3'),
+            self._member(etcd.ETCD_FLOATING_NAME, '192.168.206.1'),
+            self._member('fixed-2', '192.168.206.4')]
+
+        self.service._add_fixed_etcd_members_for_multiplex(self.context)
+
+        mock_retire.assert_called_once_with(self.context)
+
+    @mock.patch.object(manager.ConductorManager,
+                       '_retire_floating_etcd_service')
+    @mock.patch('sysinv.common.etcd.member_exists', return_value=True)
+    @mock.patch('sysinv.common.etcd.get_members')
+    def test_pending_flag_without_floating_member_retires_service(
+            self, mock_members, mock_exists, mock_retire):
+        system = self.dbapi.isystem_get_one()
+        caps = dict(system.capabilities)
+        caps[constants.ETCD_FLOATING_RETIREMENT_PENDING] = True
+        self.dbapi.isystem_update(system.uuid, {'capabilities': caps})
+        mock_members.return_value = [
+            self._member('fixed-0', '192.168.206.2'),
+            self._member('fixed-1', '192.168.206.3'),
+            self._member('fixed-2', '192.168.206.4')]
+
+        self.service._add_fixed_etcd_members_for_multiplex(self.context)
+
+        mock_retire.assert_called_once_with(self.context)
+
+    @mock.patch.object(manager.ConductorManager, '_config_apply_runtime_manifest')
+    @mock.patch.object(manager.ConductorManager, '_config_update_hosts',
+                       return_value='uuid')
+    def test_retire_clears_flag_and_applies_runtime_class(
+            self, mock_update, mock_apply):
+        system = self.dbapi.isystem_get_one()
+        caps = dict(system.capabilities)
+        caps[constants.ETCD_FLOATING_RETIREMENT_PENDING] = True
+        self.dbapi.isystem_update(system.uuid, {'capabilities': caps})
+
+        self.service._retire_floating_etcd_service(self.context)
+
+        self.assertNotIn(constants.ETCD_FLOATING_RETIREMENT_PENDING,
+                         self.dbapi.isystem_get_one().capabilities)
+        self.assertEqual(
+            ['platform::sm::etcd_floating::retire::runtime'],
+            mock_apply.call_args[0][2]['classes'])
+
+
+class KubeApiserverEtcdServersTestCase(base.DbTestCase):
+    """Tests for keeping each kube-apiserver on the etcd membership.
+
+    Covers:
+      - a stale apiserver gets change_apiserver_parameters
+      - one controller per pass, active controller last
+      - nothing while a member is a learner or not yet started
+      - nothing while the voters differ from the controllers in the
+        inventory; only those controllers are expected as members
+      - nothing while an apiserver is missing or not Ready, and an apply
+        in progress is not repeated; unrelated pending config does not block
+      - all apiservers current but kubeadm-config stale: active only
+      - not multiplex: no-op
+    """
+
+    C0 = 'https://192.168.206.2:2379'
+    C1 = 'https://192.168.206.3:2379'
+    C2 = 'https://192.168.206.4:2379'
+
+    def setUp(self):
+        super(KubeApiserverEtcdServersTestCase, self).setUp()
+        self.service = manager.ConductorManager('test-host', 'test-topic')
+        self.service.dbapi = self.dbapi
+        self.service._kube = mock.MagicMock()
+        self.context = context.get_admin_context()
+        self.hosts = [self._host('controller-0', 'uuid-0'),
+                      self._host('controller-1', 'uuid-1'),
+                      self._host('controller-2', 'uuid-2')]
+        self.service.host_uuid = 'uuid-0'
+        self.pods = {}
+        self.service._kube.kube_get_pod.side_effect = (
+            lambda name, namespace: self.pods.get(name))
+        self.kubeadm = [self.C0, self.C1, self.C2]
+
+        for target, kwargs in (
+                ('is_multiplex_system', {'return_value': True}),
+                ('get_primary_address_by_name',
+                 {'side_effect': self._address})):
+            p = mock.patch.object(manager.cutils, target, **kwargs)
+            p.start()
+            self.addCleanup(p.stop)
+        p = mock.patch.object(self.service.dbapi, 'ihost_get_by_personality',
+                              side_effect=lambda personality: self.hosts)
+        p.start()
+        self.addCleanup(p.stop)
+        p = mock.patch.object(self.service, '_kubeadm_config_etcd_endpoints',
+                              side_effect=lambda: sorted(self.kubeadm))
+        p.start()
+        self.addCleanup(p.stop)
+        p = mock.patch.object(self.service,
+                              '_apply_kube_apiserver_etcd_servers')
+        self.mock_apply = p.start()
+        self.addCleanup(p.stop)
+        p = mock.patch('sysinv.common.etcd.get_cluster_endpoints',
+                       return_value=self.C0)
+        p.start()
+        self.addCleanup(p.stop)
+        self.members = [self._member('fixed-0', self.C0),
+                        self._member('fixed-1', self.C1),
+                        self._member('fixed-2', self.C2)]
+        p = mock.patch('sysinv.common.etcd.get_members',
+                       side_effect=lambda endpoint=None: self.members)
+        p.start()
+        self.addCleanup(p.stop)
+
+    @staticmethod
+    def _host(hostname, uuid):
+        return mock.Mock(hostname=hostname, uuid=uuid,
+                         administrative=constants.ADMIN_UNLOCKED,
+                         operational=constants.OPERATIONAL_ENABLED,
+                         config_target='cfg', config_applied='cfg')
+
+    @staticmethod
+    def _member(name, client_url, is_learner=False):
+        return {'ID': 1234, 'name': name,
+                'peerURLs': [client_url.replace(':2379', ':2380')],
+                'clientURLs': [client_url], 'isLearner': is_learner}
+
+    def _address(self, dbapi, name, networktype, raise_exc=False):
+        table = {'controller-0-cluster-host': '192.168.206.2',
+                 'controller-1-cluster-host': '192.168.206.3',
+                 'controller-2-cluster-host': '192.168.206.4'}
+        if name not in table:
+            return None
+        return mock.Mock(address=table[name])
+
+    def _pod(self, hostname, endpoints):
+        container = mock.Mock(
+            command=['kube-apiserver',
+                     '--etcd-servers=%s' % ','.join(endpoints)],
+            args=[])
+        pod = mock.Mock()
+        pod.spec.containers = [container]
+        pod.status.conditions = [mock.Mock(type='Ready', status='True')]
+        self.pods['kube-apiserver-%s' % hostname] = pod
+
+    def _all_pods(self, endpoints):
+        for host in self.hosts:
+            self._pod(host.hostname, endpoints)
+
+    def _applied_to(self):
+        return [c[0][1].hostname for c in self.mock_apply.call_args_list]
+
+    def test_a_stale_apiserver_is_updated(self):
+        self._all_pods([self.C0, self.C1, self.C2])
+        self._pod('controller-2', [self.C0, self.C1])
+
+        self.service._reconcile_kube_apiserver_etcd_servers(self.context)
+
+        self.assertEqual(['controller-2'], self._applied_to())
+
+    def test_one_controller_per_pass_active_last(self):
+        self._all_pods([self.C0, self.C1])
+
+        self.service._reconcile_kube_apiserver_etcd_servers(self.context)
+        self.assertEqual(['controller-1'], self._applied_to())
+
+        self._pod('controller-1', [self.C0, self.C1, self.C2])
+        self.service._reconcile_kube_apiserver_etcd_servers(self.context)
+        self.assertEqual(['controller-1', 'controller-2'], self._applied_to())
+
+        self._pod('controller-2', [self.C0, self.C1, self.C2])
+        self.service._reconcile_kube_apiserver_etcd_servers(self.context)
+        self.assertEqual(['controller-1', 'controller-2', 'controller-0'],
+                         self._applied_to())
+
+    def test_nothing_while_a_member_is_a_learner(self):
+        self._all_pods([self.C0, self.C1])
+        self.members[2] = self._member('fixed-2', self.C2, is_learner=True)
+
+        self.service._reconcile_kube_apiserver_etcd_servers(self.context)
+
+        self.mock_apply.assert_not_called()
+
+    def test_nothing_while_a_member_has_not_started(self):
+        self._all_pods([self.C0, self.C1])
+        self.members[2]['name'] = ''
+
+        self.service._reconcile_kube_apiserver_etcd_servers(self.context)
+
+        self.mock_apply.assert_not_called()
+
+    def test_nothing_while_voters_differ_from_configured(self):
+        # controller-2 is configured but has no member yet.
+        self._all_pods([self.C0, self.C1])
+        self.members = self.members[:2]
+
+        self.service._reconcile_kube_apiserver_etcd_servers(self.context)
+
+        self.mock_apply.assert_not_called()
+
+    def test_unrelated_pending_configuration_does_not_block(self):
+        # A locked controller nearly always has configuration pending; that
+        # must not hold back the endpoint update on the others.
+        self._all_pods([self.C0, self.C1])
+        self.hosts[1].config_target = 'new'
+
+        self.service._reconcile_kube_apiserver_etcd_servers(self.context)
+
+        self.assertEqual(['controller-1'], self._applied_to())
+
+    def test_nothing_while_an_apiserver_is_not_ready(self):
+        self._all_pods([self.C0, self.C1])
+        self.pods['kube-apiserver-controller-2'].status.conditions = [
+            mock.Mock(type='Ready', status='False')]
+
+        self.service._reconcile_kube_apiserver_etcd_servers(self.context)
+
+        self.mock_apply.assert_not_called()
+
+    def test_nothing_while_an_apiserver_pod_is_missing(self):
+        self._all_pods([self.C0, self.C1])
+        del self.pods['kube-apiserver-controller-2']
+
+        self.service._reconcile_kube_apiserver_etcd_servers(self.context)
+
+        self.mock_apply.assert_not_called()
+
+    @mock.patch.object(manager.time, 'monotonic')
+    def test_an_apply_in_progress_is_not_repeated(self, mock_time):
+        self._all_pods([self.C0, self.C1])
+        mock_time.return_value = 1000.0
+        self.service._reconcile_kube_apiserver_etcd_servers(self.context)
+        self.assertEqual(['controller-1'], self._applied_to())
+
+        # Next pass, controller-1's apiserver has not restarted yet.
+        mock_time.return_value = 1180.0
+        self.service._reconcile_kube_apiserver_etcd_servers(self.context)
+        self.assertEqual(['controller-1'], self._applied_to())
+
+        # Still stale after the timeout: applied again.
+        mock_time.return_value = 1000.0 + 601
+        self.service._reconcile_kube_apiserver_etcd_servers(self.context)
+        self.assertEqual(['controller-1', 'controller-1'], self._applied_to())
+
+    def test_only_controllers_in_the_inventory_are_configured(self):
+        # controller-2 has an address in the table but is not in the
+        # inventory, so it must not be expected as a member.
+        self.hosts = self.hosts[:2]
+        self.members = self.members[:2]
+        self._pod('controller-0', [self.C0, self.C1])
+        self._pod('controller-1', [self.C0])
+        self.kubeadm = [self.C0, self.C1]
+
+        self.service._reconcile_kube_apiserver_etcd_servers(self.context)
+
+        self.assertEqual(['controller-1'], self._applied_to())
+
+    def test_a_locked_controller_is_skipped(self):
+        self._all_pods([self.C0, self.C1])
+        self.hosts[1].administrative = constants.ADMIN_LOCKED
+
+        self.service._reconcile_kube_apiserver_etcd_servers(self.context)
+
+        self.assertEqual(['controller-2'], self._applied_to())
+
+    def test_stale_kubeadm_config_is_updated_on_the_active_only(self):
+        self._all_pods([self.C0, self.C1, self.C2])
+        self.kubeadm = [self.C0, self.C1]
+
+        self.service._reconcile_kube_apiserver_etcd_servers(self.context)
+
+        self.assertEqual(['controller-0'], self._applied_to())
+
+    def test_everything_current_is_a_no_op(self):
+        self._all_pods([self.C0, self.C1, self.C2])
+
+        self.service._reconcile_kube_apiserver_etcd_servers(self.context)
+
+        self.mock_apply.assert_not_called()
+
+    def test_not_multiplex_is_a_no_op(self):
+        self._all_pods([self.C0, self.C1])
+        manager.cutils.is_multiplex_system.return_value = False
+
+        self.service._reconcile_kube_apiserver_etcd_servers(self.context)
+
+        self.mock_apply.assert_not_called()
+
+    def test_kubeadm_config_endpoints_parsed(self):
+        # Calls the real method (setUp patches it on the instance).
+        self.service._kube.kube_read_config_map.return_value = mock.Mock(
+            data={'ClusterConfiguration': (
+                'apiVersion: kubeadm.k8s.io/v1beta4\n'
+                'etcd:\n'
+                '  external:\n'
+                '    caFile: /etc/etcd/ca.crt\n'
+                '    endpoints:\n'
+                '    - %s\n'
+                '    - %s\n' % (self.C1, self.C0))})
+        self.assertEqual(
+            [self.C0, self.C1],
+            manager.ConductorManager._kubeadm_config_etcd_endpoints(
+                self.service))
+
+    def test_etcd_servers_parsed_from_the_pod(self):
+        self._pod('controller-0', [self.C1, self.C0])
+        self.assertEqual(
+            [self.C0, self.C1],
+            self.service._kube_apiserver_etcd_servers(
+                self.pods['kube-apiserver-controller-0']))
+
+
+class EtcdMultiplexStaleMemberTestCase(base.DbTestCase):
+    """A deleted controller's fixed etcd member is removed by the audit."""
+
+    def setUp(self):
+        super(EtcdMultiplexStaleMemberTestCase, self).setUp()
+        self.service = manager.ConductorManager('test-host', 'test-topic')
+        self.service.dbapi = self.dbapi
+        self.context = context.get_admin_context()
+        self.hosts = [mock.Mock(hostname='controller-0', unit_number=0),
+                      mock.Mock(hostname='controller-1', unit_number=1)]
+        p = mock.patch('sysinv.common.etcd.is_endpoint_healthy',
+                       return_value=False)
+        self.mock_healthy = p.start()
+        self.addCleanup(p.stop)
+
+    @staticmethod
+    def _member(name, address, is_learner=False):
+        return {'ID': 1234, 'name': name,
+                'peerURLs': ['https://%s:2380' % address],
+                'clientURLs': ['https://%s:2379' % address],
+                'isLearner': is_learner}
+
+    def _members(self, *extra):
+        return [self._member('fixed-0', '192.168.206.2'),
+                self._member('fixed-1', '192.168.206.3')] + list(extra)
+
+    @mock.patch('sysinv.common.etcd.remove_member')
+    def test_member_of_a_deleted_controller_is_removed(self, mock_remove):
+        members = self._members(self._member('fixed-2', '192.168.206.4'))
+
+        self.assertTrue(self.service._remove_stale_fixed_etcd_member(
+            members, self.hosts))
+
+        mock_remove.assert_called_once_with(
+            'fixed-2', peer_url='https://192.168.206.4:2380')
+
+    @mock.patch('sysinv.common.etcd.remove_member')
+    def test_a_member_that_still_answers_is_kept(self, mock_remove):
+        # The inventory alone is not enough to remove a serving voter.
+        self.mock_healthy.return_value = True
+        members = self._members(self._member('fixed-2', '192.168.206.4'))
+
+        self.assertFalse(self.service._remove_stale_fixed_etcd_member(
+            members, self.hosts))
+        mock_remove.assert_not_called()
+
+    @mock.patch('sysinv.common.etcd.remove_member')
+    def test_a_stale_learner_is_removed(self, mock_remove):
+        members = self._members(
+            self._member('fixed-2', '192.168.206.4', is_learner=True))
+
+        self.assertTrue(self.service._remove_stale_fixed_etcd_member(
+            members, self.hosts))
+        mock_remove.assert_called_once()
+
+    @mock.patch('sysinv.common.etcd.remove_member')
+    def test_members_of_inventory_controllers_are_kept(self, mock_remove):
+        hosts = self.hosts + [mock.Mock(hostname='controller-2',
+                                        unit_number=2)]
+        members = self._members(self._member('fixed-2', '192.168.206.4'))
+
+        self.assertFalse(self.service._remove_stale_fixed_etcd_member(
+            members, hosts))
+        mock_remove.assert_not_called()
+
+    @mock.patch('sysinv.common.etcd.remove_member')
+    def test_floating_and_unnamed_members_are_kept(self, mock_remove):
+        unnamed = self._member('', '192.168.206.4', is_learner=True)
+        members = self._members(
+            self._member(etcd.ETCD_FLOATING_NAME, '192.168.206.1'), unnamed)
+
+        self.assertFalse(self.service._remove_stale_fixed_etcd_member(
+            members, self.hosts))
+        mock_remove.assert_not_called()
+
+    @mock.patch('sysinv.common.etcd.remove_member')
+    def test_nothing_removed_while_a_unit_number_is_unknown(self, mock_remove):
+        hosts = [self.hosts[0], mock.Mock(hostname='controller-x',
+                                          unit_number=None)]
+        members = self._members(self._member('fixed-2', '192.168.206.4'))
+
+        self.assertFalse(self.service._remove_stale_fixed_etcd_member(
+            members, hosts))
+        mock_remove.assert_not_called()
+
+    @mock.patch('sysinv.common.etcd.add_member')
+    @mock.patch('sysinv.common.etcd.remove_member')
+    @mock.patch('sysinv.common.etcd.get_members')
+    def test_audit_removes_before_registering(self, mock_members,
+                                              mock_remove, mock_add):
+        mock_members.return_value = self._members(
+            self._member('fixed-2', '192.168.206.4'))
+        with mock.patch.object(self.service.dbapi, 'ihost_get_by_personality',
+                               return_value=self.hosts):
+            self.service._add_fixed_etcd_members_for_multiplex(self.context)
+
+        mock_remove.assert_called_once_with(
+            'fixed-2', peer_url='https://192.168.206.4:2380')
+        mock_add.assert_not_called()
