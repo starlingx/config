@@ -1423,3 +1423,86 @@ class InterfaceNetworkDeleteTestCase(InterfaceNetworkTestCase):
 
         self.mock_rpcapi_update_admin_config.assert_called_once()
         self.assertEqual(True, self.mock_rpcapi_update_admin_config.call_args.args[2])
+
+
+class InterfaceNetworkMultiplexTestCase(InterfaceNetworkTestCase):
+    """OAM and admin networks only go on controller-0 and controller-1 of a
+    multiplex system."""
+
+    def setUp(self):
+        super(InterfaceNetworkMultiplexTestCase, self).setUp()
+        self.set_system_mode(constants.SYSTEM_MODE_MULTIPLEX)
+        p = mock.patch('sysinv.common.utils.is_multiplex_system',
+                       return_value=True)
+        p.start()
+        self.addCleanup(p.stop)
+        p = mock.patch(
+            'sysinv.conductor.rpcapi.ConductorAPI.update_admin_config')
+        self.mock_update_admin = p.start()
+        self.addCleanup(p.stop)
+        self.controller_2 = dbutils.create_test_ihost(
+            id='3',
+            uuid=None,
+            forisystemid=self.system.id,
+            hostname='controller-2',
+            personality=constants.CONTROLLER,
+            subfunctions=constants.CONTROLLER,
+            mgmt_mac='01:02.03.04.05.C2',
+            mgmt_ip='192.168.204.4',
+            invprovision=constants.PROVISIONED,
+        )
+
+    def _post_network(self, host, network, expect_errors):
+        interface = dbutils.create_test_interface(
+            ifname='enp0s8', forihostid=host.id)
+        body = dbutils.post_get_test_interface_network(
+            interface_uuid=interface.uuid, network_uuid=network.uuid)
+        return self._post_and_check(body, expect_errors=expect_errors)
+
+    def test_admin_network_rejected_on_controller_2(self):
+        response = self._post_network(self.controller_2,
+                                      self.admin_network, True)
+        self.assertIn("only supported on controller-0 and controller-1",
+                      response.json['error_message'])
+        self.assertIn("'admin'", response.json['error_message'])
+        self.assertIn('controller-2', response.json['error_message'])
+        self.mock_update_admin.assert_not_called()
+
+    def test_oam_network_rejected_on_controller_2(self):
+        response = self._post_network(self.controller_2,
+                                      self.oam_network, True)
+        self.assertIn("only supported on controller-0 and controller-1",
+                      response.json['error_message'])
+        self.assertIn("'oam'", response.json['error_message'])
+
+    def test_admin_network_accepted_on_controller_0(self):
+        pool = self.address_pool_admin
+        self._create_controller_address(pool, constants.NETWORK_TYPE_ADMIN)
+        self._post_network(self.controller, self.admin_network, False)
+        self.mock_update_admin.assert_called_once()
+
+    def test_mgmt_network_is_not_refused_on_controller_2(self):
+        interface = dbutils.create_test_interface(
+            ifname='enp0s8', forihostid=self.controller_2.id)
+        body = dbutils.post_get_test_interface_network(
+            interface_uuid=interface.uuid,
+            network_uuid=self.cluster_host_network.uuid)
+        response = self.post_json(self._get_path(), body, expect_errors=True)
+        if response.status_int != http_client.OK:
+            self.assertNotIn("only supported on controller-0",
+                             response.json['error_message'])
+
+    def test_admin_network_not_refused_when_not_multiplex(self):
+        # Outside multiplex the host name does not matter.
+        with mock.patch('sysinv.common.utils.is_multiplex_system',
+                        return_value=False):
+            interface = dbutils.create_test_interface(
+                ifname='enp0s8', forihostid=self.controller_2.id)
+            body = dbutils.post_get_test_interface_network(
+                interface_uuid=interface.uuid,
+                network_uuid=self.admin_network.uuid)
+            response = self.post_json(self._get_path(), body,
+                                      expect_errors=True)
+            if response.status_int != http_client.OK:
+                self.assertNotIn("only supported on controller-0",
+                                 response.json['error_message'])

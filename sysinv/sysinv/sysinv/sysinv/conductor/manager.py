@@ -1762,6 +1762,7 @@ class ConductorManager(service.PeriodicService):
             #
             # Start by searching through the address pool for
             # static controller pxeboot addresses.
+            static_macs = set()
             for address in self.dbapi._addresses_get_by_pool_uuid(
                     pxeboot_network.pool_uuid):
                 pxeboot_hostname = re.sub("-%s$" % constants.NETWORK_TYPE_PXEBOOT, '',
@@ -1788,6 +1789,7 @@ class ConductorManager(service.PeriodicService):
                         LOG.info("%s: adding '%s' from database to %s" % (
                             func, line.strip(), dnsmasq_hosts_file))
                         f_out.write(line)
+                        static_macs.add(host.mgmt_mac)
 
                         # Also add a line to dnsmasq.addn_hosts for dnslookup
                         # of the static (non-dhcp'ed) controller pxeboot hostnames.
@@ -1821,8 +1823,13 @@ class ConductorManager(service.PeriodicService):
                         if host.hostname is None:
                             # just in case
                             continue
-                        elif "controller" in host.hostname:
-                            # controllers are already added
+                        elif (host.mgmt_mac in static_macs or
+                              host.hostname in
+                              constants.CONTROLLER_SM_PAIR_HOSTNAMES):
+                            # Added above as a static entry. Controllers
+                            # past the Service Manager pair have no static
+                            # pxeboot address and use their lease, as
+                            # workers do.
                             continue
                         elif deleted_hostname and deleted_hostname == host.hostname:
                             # handle the delete case
