@@ -468,10 +468,32 @@ class SystemController(rest.RestController):
                            "system" % new_system_mode)
                     raise wsme.exc.ClientSideError(msg)
 
+                # A Distributed Cloud system controller cannot become
+                # multiplex either.
+                if (new_system_mode == constants.SYSTEM_MODE_MULTIPLEX and
+                        rpc_isystem['distributed_cloud_role'] ==
+                        constants.DISTRIBUTED_CLOUD_ROLE_SYSTEMCONTROLLER):
+                    raise wsme.exc.ClientSideError(
+                        _("A multiplex system cannot be a Distributed Cloud "
+                          "system controller."))
+
                 # Allow modification to system mode during bootstrap. Once the
                 # initial configuration is complete, this type of request will
                 # be bound to the conditions below.
                 if cutils.is_initial_config_complete():
+                    # A multiplex system never goes back: there is
+                    # no reverse conversion of etcd, Ceph and DRBD. The way
+                    # back is a restore from a backup taken before the
+                    # conversion.
+                    if (rpc_isystem.system_mode ==
+                            constants.SYSTEM_MODE_MULTIPLEX and
+                            new_system_mode !=
+                            constants.SYSTEM_MODE_MULTIPLEX):
+                        msg = _("Cannot modify system mode from %s to %s. "
+                                "A multiplex system cannot be reverted; "
+                                "restore from a backup instead."
+                                % (rpc_isystem.system_mode, new_system_mode))
+                        raise wsme.exc.ClientSideError(msg)
                     # A system can grow (simplex -> duplex/duplex-direct,
                     # and duplex/duplex-direct -> multiplex) and can
                     # switch between duplex and duplex-direct, but it cannot
@@ -608,6 +630,18 @@ class SystemController(rest.RestController):
                 raise wsme.exc.ClientSideError(_("Unexpected value '%s' specified"
                                                 " for distributed_cloud_role"
                                                 % distributed_cloud_role))
+
+            # The Distributed Cloud manager services are managed by SM, so a
+            # multiplex system cannot be a system controller.
+            if (distributed_cloud_role ==
+                    constants.DISTRIBUTED_CLOUD_ROLE_SYSTEMCONTROLLER and
+                    (rpc_isystem['system_mode'] ==
+                     constants.SYSTEM_MODE_MULTIPLEX or
+                     patched_system.get('system_mode') ==
+                     constants.SYSTEM_MODE_MULTIPLEX)):
+                raise wsme.exc.ClientSideError(
+                    _("A multiplex system cannot be a Distributed Cloud "
+                      "system controller."))
 
             if distributed_cloud_role == rpc_isystem['distributed_cloud_role']:
                 # idempotent/re-entrant

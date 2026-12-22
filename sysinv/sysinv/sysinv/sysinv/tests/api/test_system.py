@@ -1014,3 +1014,75 @@ class TestSystemUpdateModeTransitions(TestSystem):
                          constants.SYSTEM_MODE_MULTIPLEX,
                          constants.SYSTEM_MODE_SIMPLEX,
                          expect_errors=True, msg=msg)
+
+
+@mock.patch('socket.gethostname', return_value='controller-0')
+@mock.patch('sysinv.api.controllers.v1.system.SystemController.'
+            '_check_controller_locked')
+class TestSystemControllerRoleOnMultiplex(TestSystem):
+    """A multiplex system cannot be a Distributed Cloud system controller."""
+
+    MSG = ("A multiplex system cannot be a Distributed Cloud "
+           "system controller.")
+
+    def _make_system(self, system_mode):
+        self.system = dbutils.create_test_isystem(
+            system_type=constants.TIS_AIO_BUILD, system_mode=system_mode)
+        self.test_network = TestNetworkSetup(
+            self.system,
+            controller_administrative_status=constants.ADMIN_LOCKED)
+        self.test_network._create_mgmt_interface_network()
+        self.test_network._create_cluster_host_interface_network()
+
+    @mock.patch('sysinv.common.utils.is_initial_config_complete',
+                return_value=True)
+    def test_system_controller_role_rejected_on_multiplex(
+            self, mock_init, mock_locked, mock_host):
+        self._make_system(constants.SYSTEM_MODE_MULTIPLEX)
+        self._patch_and_check(
+            self._get_path(self.system.uuid),
+            {'distributed_cloud_role':
+             constants.DISTRIBUTED_CLOUD_ROLE_SYSTEMCONTROLLER},
+            expect_errors=True, expected_error_message=self.MSG)
+        system = db_api.get_instance().isystem_get_one()
+        self.assertIsNone(system.distributed_cloud_role)
+
+    @mock.patch('sysinv.common.utils.is_initial_config_complete',
+                return_value=True)
+    def test_system_controller_role_rejected_when_mode_changes_to_multiplex(
+            self, mock_init, mock_locked, mock_host):
+        self._make_system(constants.SYSTEM_MODE_DUPLEX)
+        self._patch_and_check(
+            self._get_path(self.system.uuid),
+            {'system_mode': constants.SYSTEM_MODE_MULTIPLEX,
+             'distributed_cloud_role':
+             constants.DISTRIBUTED_CLOUD_ROLE_SYSTEMCONTROLLER},
+            expect_errors=True, expected_error_message=self.MSG)
+
+    @mock.patch('sysinv.common.utils.is_initial_config_complete',
+                return_value=True)
+    def test_system_controller_cannot_be_converted_to_multiplex(
+            self, mock_init, mock_locked, mock_host):
+        # The role is already set; only the mode changes in this request.
+        self._make_system(constants.SYSTEM_MODE_DUPLEX)
+        db_api.get_instance().isystem_update(
+            self.system.uuid,
+            {'distributed_cloud_role':
+             constants.DISTRIBUTED_CLOUD_ROLE_SYSTEMCONTROLLER})
+        self._patch_and_check(
+            self._get_path(self.system.uuid),
+            {'system_mode': constants.SYSTEM_MODE_MULTIPLEX},
+            expect_errors=True, expected_error_message=self.MSG)
+        system = db_api.get_instance().isystem_get_one()
+        self.assertEqual(constants.SYSTEM_MODE_DUPLEX, system.system_mode)
+
+    @mock.patch('sysinv.common.utils.is_initial_config_complete',
+                return_value=True)
+    def test_duplex_without_the_role_converts_to_multiplex(
+            self, mock_init, mock_locked, mock_host):
+        self._make_system(constants.SYSTEM_MODE_DUPLEX)
+        self._patch_and_check(
+            self._get_path(self.system.uuid),
+            {'system_mode': constants.SYSTEM_MODE_MULTIPLEX})
+        system = db_api.get_instance().isystem_get_one()
+        self.assertEqual(constants.SYSTEM_MODE_MULTIPLEX, system.system_mode)

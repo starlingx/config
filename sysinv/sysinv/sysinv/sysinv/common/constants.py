@@ -205,6 +205,7 @@ CONTROLLER_HOSTNAME = 'controller'
 CONTROLLER_0_HOSTNAME = '%s-0' % CONTROLLER_HOSTNAME
 CONTROLLER_1_HOSTNAME = '%s-1' % CONTROLLER_HOSTNAME
 
+
 # Service Manager runs on the first two controllers only. Every mode has
 # these; multiplex adds more alongside them.
 CONTROLLER_SM_PAIR_HOSTNAMES = [CONTROLLER_0_HOSTNAME, CONTROLLER_1_HOSTNAME]

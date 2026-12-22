@@ -2626,6 +2626,46 @@ class HostController(rest.RestController):
 
         return True
 
+    @staticmethod
+    def _check_multiplex_sm_controller_remains(ihost, action,
+                                               require_available=False):
+        """Keep a Service Manager controller in service on multiplex.
+
+        Locking or deleting controller-0 or controller-1 is rejected unless
+        the other one is unlocked and enabled, since the platform services
+        run on that pair only. Controllers past the pair, and duplex
+        systems, are not affected.
+
+        With require_available the other one must also not be degraded.
+        """
+        pair = constants.CONTROLLER_SM_PAIR_HOSTNAMES
+        if (ihost['personality'] != constants.CONTROLLER or
+                ihost['hostname'] not in pair or
+                not cutils.is_multiplex_system(pecan.request.dbapi)):
+            return
+        controllers = pecan.request.dbapi.ihost_get_by_personality(
+            constants.CONTROLLER)
+        # A degraded mate still counts for a delete or a forced lock: the
+        # host being removed is already out of service and would not help
+        # with a fault on the mate.
+        in_service = [c for c in controllers
+                      if c['uuid'] != ihost['uuid'] and
+                      c['hostname'] in pair and
+                      c['administrative'] == constants.ADMIN_UNLOCKED and
+                      c['operational'] == constants.OPERATIONAL_ENABLED and
+                      not (require_available and
+                           c['availability'] ==
+                           constants.AVAILABILITY_DEGRADED)]
+        if not in_service:
+            state = ("unlocked, enabled and not degraded"
+                     if require_available else "unlocked and enabled")
+            raise wsme.exc.ClientSideError(
+                _("%(host)s : Rejected: host-%(action)s would leave no "
+                  "Service Manager controller (controller-0 or "
+                  "controller-1) %(state)s." % {'host': ihost['hostname'],
+                                                'action': action,
+                                                'state': state}))
+
     @cutils.synchronized(LOCK_NAME)
     @wsme_pecan.wsexpose(None, six.text_type, status_code=204)
     def delete(self, ihost_id):
@@ -2647,6 +2687,9 @@ class HostController(rest.RestController):
                 host = ihost.hostname
 
             raise exception.HostLocked(action=constants.DELETE_ACTION, host=host)
+
+        self._check_multiplex_sm_controller_remains(ihost,
+                                                    constants.DELETE_ACTION)
 
         if StorageBackendConfig.has_backend(pecan.request.dbapi,
                                             constants.SB_TYPE_CEPH_ROOK):
@@ -5690,6 +5733,46 @@ class HostController(rest.RestController):
             self.check_lock_storage(hostupdate, force=True)
         return True
 
+    @staticmethod
+    def _check_multiplex_lock_controller(hostupdate):
+        """Multiplex lock guard, based on the etcd quorum.
+
+        Up to floor((N-1)/2) controllers may be locked or down together,
+        judged on the controllers actually healthy, so a lock is rejected
+        when it would take one more etcd member out of service than the
+        cluster tolerates. A controller that is already down can always be
+        locked: that does not change how many are out of service. --force
+        does not bypass the guard.
+        """
+        ihost = hostupdate.ihost_orig
+        # An enabled controller, even a degraded one, is a running etcd
+        # member; locking one that is not enabled takes nothing away.
+        if ihost['operational'] != constants.OPERATIONAL_ENABLED:
+            return
+        # A controller that was added but not yet installed has no etcd
+        # member, so it is neither part of N nor out of service.
+        controllers = cutils.get_provisioned_controllers(pecan.request.dbapi)
+        out_of_service = [
+            c['hostname'] for c in controllers
+            if c['uuid'] != ihost['uuid'] and (
+                c['administrative'] == constants.ADMIN_LOCKED or
+                c['ihost_action'] in (constants.LOCK_ACTION,
+                                      constants.FORCE_LOCK_ACTION) or
+                c['operational'] != constants.OPERATIONAL_ENABLED)]
+        tolerated = (len(controllers) - 1) // 2
+        if len(out_of_service) + 1 > tolerated:
+            reason = (_("%(host)s : Rejected: a multiplex system with %(n)d "
+                        "controllers keeps its etcd quorum with at most "
+                        "%(max)d locked or down") % {
+                          'host': ihost['hostname'], 'n': len(controllers),
+                          'max': tolerated})
+            if out_of_service:
+                reason += _(", and %(down)s %(verb)s already locked or "
+                            "down") % {
+                    'down': ', '.join(sorted(out_of_service)),
+                    'verb': 'is' if len(out_of_service) == 1 else 'are'}
+            raise wsme.exc.ClientSideError(reason + '.')
+
     def check_lock_controller(self, hostupdate, force=False, unsafe=False):
         """Pre lock semantic checks for controller"""
 
@@ -5704,6 +5787,14 @@ class HostController(rest.RestController):
                 raise wsme.exc.ClientSideError(
                     _("%s : Rejected: Can not lock an active "
                       "controller.") % hostupdate.ihost_orig['hostname'])
+
+        # --force does not bypass the multiplex guard; --force --unsafe is
+        # the override for an operator who accepts losing the quorum.
+        if cutils.is_multiplex_system(pecan.request.dbapi) and not unsafe:
+            self._check_multiplex_lock_controller(hostupdate)
+            self._check_multiplex_sm_controller_remains(
+                hostupdate.ihost_orig, constants.LOCK_ACTION,
+                require_available=not force)
 
         # Prevent locking controller hosts during certain states of the upgrade, except forcefully
         if not force:
