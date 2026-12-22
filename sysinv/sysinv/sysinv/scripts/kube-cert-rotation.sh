@@ -685,7 +685,7 @@ rm -rf ${TEMP_WORK_DIR}
 # step 2, restart affected kubernetes components and system services
 # Restart apiserver
 if [ ${RESTART_APISERVER} -eq 1 ]; then
-    crictl ps | awk '/kube-apiserver/{print$1}' | xargs crictl stop > /dev/null
+    crictl ps | awk '/kube-apiserver/{print$1}' | xargs -r crictl stop > /dev/null
     if [ $? -ne 0 ]; then
         ERR_REASON="Failed to restart kube-apiserver."
         ERR=2
@@ -693,7 +693,7 @@ if [ ${RESTART_APISERVER} -eq 1 ]; then
 fi
 # Restart controller-manager
 if [ ${RESTART_CONTROLLER_MANAGER} -eq 1 ]; then
-    crictl ps | awk '/kube-controller-manager/{print$1}' | xargs crictl stop > /dev/null
+    crictl ps | awk '/kube-controller-manager/{print$1}' | xargs -r crictl stop > /dev/null
     if [ $? -ne 0 ]; then
         ERR_REASON="Failed to restart kube-controller-manager."
         ERR=2
@@ -701,7 +701,7 @@ if [ ${RESTART_CONTROLLER_MANAGER} -eq 1 ]; then
 fi
 # Restart scheduler
 if [ ${RESTART_SCHEDULER} -eq 1 ]; then
-    crictl ps | awk '/kube-scheduler/{print$1}' | xargs crictl stop > /dev/null
+    crictl ps | awk '/kube-scheduler/{print$1}' | xargs -r crictl stop > /dev/null
     if [ $? -ne 0 ]; then
         ERR_REASON="Failed to restart kube-scheduler."
         ERR=2
