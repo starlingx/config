@@ -476,7 +476,7 @@ def _get_mate_ctrl_lvg(lvg):
             _("Internal Error: VG %(vg)s exists on a host with "
               "%(pers)s personality." % {'vg': lvg['lvm_vg_name'],
                                          'pers': ihost.personality}))
-    if ihost.hostname not in constants.CONTROLLER_SM_PAIR_HOSTNAMES:
+    if not cutils.is_sm_managed_controller(ihost):
         # Controllers beyond the Service Manager pair have no mate, so there
         # is no peer volume group to compare against.
         return None

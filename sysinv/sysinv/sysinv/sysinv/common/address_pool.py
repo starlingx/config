@@ -311,6 +311,14 @@ def assign_network_addresses_to_interface(host, interface_id, network, addrpools
 
 
 def _assign_addresses_to_controller_iface(host, interface_id, network, addrpools, dbapi):
+    if not cutils.is_sm_managed_controller(host):
+        # The address pool carries dedicated fields for the floating address
+        # and the Service Manager pair only. Controllers beyond that pair
+        # hold their addresses as ordinary named records, exactly as any
+        # other host does, so allocate them by name.
+        _assign_addresses_to_non_controller_iface(host, interface_id, network,
+                                                  addrpools, dbapi)
+        return
     if _get_system_mode(dbapi) == constants.SYSTEM_MODE_SIMPLEX and network.type in (
         constants.NETWORK_TYPE_OAM,
         constants.NETWORK_TYPE_ADMIN,
@@ -324,10 +332,8 @@ def _assign_addresses_to_controller_iface(host, interface_id, network, addrpools
         hostname = host.hostname
     id_field = HOSTNAME_ADDRESS_ID_FIELDS.get(hostname)
     if id_field is None:
-        # The address pool carries dedicated fields for the floating address
-        # and the Service Manager pair only. Controllers beyond that pair
-        # hold their addresses as ordinary named records, exactly as any
-        # other host does, so allocate them by name.
+        # No dedicated pool field for this hostname: allocate by name, as
+        # for controllers beyond the Service Manager pair.
         _assign_addresses_to_non_controller_iface(host, interface_id, network,
                                                   addrpools, dbapi)
         return
