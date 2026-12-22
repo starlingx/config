@@ -1005,6 +1005,69 @@ class ApiHostFSPutTestSuiteMixin(ApiHostFSTestCaseMixin):
         self.assertIn("Number of monitors cannot exceed",
                       response.json['error_message'])
 
+    def _add_monitor_hosts(self, count):
+        """Create count worker hosts whose ceph host-fs has a monitor."""
+        for i in range(count):
+            host = self._create_test_host(personality=constants.WORKER,
+                                          unit=i + 2,
+                                          numa_nodes=1)
+            dbutils.create_test_host_fs(
+                id=100 + i,
+                name=constants.FILESYSTEM_NAME_CEPH,
+                forihostid=host.id,
+                size=10,
+                logical_volume='ceph-lv',
+                state=constants.HOST_FS_STATUS_IN_USE,
+                capabilities={"functions": ["monitor"]})
+
+    def _put_add_monitor(self, existing_monitors, multiplex):
+        """Add the monitor function to a host with existing_monitors set."""
+        self.host = self._create_test_host(personality=constants.CONTROLLER,
+                                           unit=1,
+                                           invprovision=constants.PROVISIONED)
+        backend = dbutils.get_test_storage_backend(backend=constants.SB_TYPE_CEPH_ROOK)
+        self.dbapi.storage_ceph_rook_create(backend)
+        self._add_monitor_hosts(existing_monitors)
+        self._create_db_object('ceph', 10, 'ceph-lv',
+                               constants.HOST_FS_STATUS_READY,
+                               {"functions": ["osd"]})
+        capabilities = {"functions": ["monitor", "osd"]}
+        with mock.patch('sysinv.common.utils.is_multiplex_system',
+                        return_value=multiplex):
+            return self.put_json(self.get_update_many_url(self.host.uuid),
+                                 [[{"path": "/name",
+                                    "value": "ceph",
+                                    "op": "replace"},
+                                   {"path": "/capabilities",
+                                    "value": jsonutils.dumps(capabilities),
+                                    "op": "replace"}]],
+                                 headers=self.API_HEADERS,
+                                 expect_errors=True)
+
+    def test_put_add_fifth_monitor_on_multiplex(self):
+        """A multiplex system accepts monitors up to the usual maximum."""
+        response = self._put_add_monitor(
+            constants.FILESYSTEM_CEPH_MONITOR_MAX - 1, multiplex=True)
+        self.assertEqual(response.status_code, http_client.NO_CONTENT)
+
+    def test_put_fail_add_sixth_monitor_on_multiplex(self):
+        """A multiplex system refuses monitors beyond the usual maximum."""
+        response = self._put_add_monitor(
+            constants.FILESYSTEM_CEPH_MONITOR_MAX, multiplex=True)
+        self.assertEqual(response.status_code, http_client.BAD_REQUEST)
+        self.assertIn("Number of monitors cannot exceed %s" %
+                      constants.FILESYSTEM_CEPH_MONITOR_MAX,
+                      response.json['error_message'])
+
+    def test_put_fail_add_sixth_monitor_on_duplex(self):
+        """Other system modes keep the usual maximum."""
+        response = self._put_add_monitor(
+            constants.FILESYSTEM_CEPH_MONITOR_MAX, multiplex=False)
+        self.assertEqual(response.status_code, http_client.BAD_REQUEST)
+        self.assertIn("Number of monitors cannot exceed %s" %
+                      constants.FILESYSTEM_CEPH_MONITOR_MAX,
+                      response.json['error_message'])
+
     def test_put_fail_remove_last_monitor_in_use(self):
         """Removing the last monitor is rejected when it is in use."""
         # Create a provisioned host
@@ -2674,6 +2737,62 @@ class ApiHostFSPostTestSuiteMixin(ApiHostFSTestCaseMixin):
         self.assertEqual(response.content_type, 'application/json')
         self.assertEqual(response.status_code, http_client.BAD_REQUEST)
         self.assertIn("Number of monitors cannot exceed",
+                      response.json['error_message'])
+
+    def _post_add_monitor(self, existing_monitors, multiplex):
+        """Create a ceph host-fs on self.host with existing_monitors set."""
+        backend = dbutils.get_test_storage_backend(backend=constants.SB_TYPE_CEPH_ROOK)
+        self.dbapi.storage_ceph_rook_create(backend)
+        dbutils.create_test_lvg(lvm_vg_name='cgts-vg',
+                                forihostid=self.host.id)
+        for i in range(existing_monitors):
+            worker = self._create_test_host(
+                constants.WORKER,
+                numa_nodes=1,
+                unit=i + 1,
+                administrative=constants.ADMIN_LOCKED)
+            dbutils.create_test_host_fs(
+                id=100 + i,
+                name='ceph',
+                forihostid=worker.id,
+                size=20,
+                logical_volume='ceph-lv',
+                state=constants.HOST_FS_STATUS_IN_USE,
+                capabilities={"functions": ["monitor"]})
+
+        with mock.patch('sysinv.common.utils.is_multiplex_system',
+                        return_value=multiplex):
+            return self.post_json('/host_fs',
+                                  {'ihost_uuid': self.host.uuid,
+                                   'name': 'ceph',
+                                   'size': 20},
+                                  headers=self.API_HEADERS,
+                                  expect_errors=True)
+
+    def test_post_add_fifth_monitor_on_multiplex(self):
+        """A multiplex system accepts monitors up to the usual maximum."""
+        response = self._post_add_monitor(
+            constants.FILESYSTEM_CEPH_MONITOR_MAX - 1,
+            multiplex=True)
+        self.assertEqual(response.status_code, http_client.OK)
+
+    def test_post_fail_add_sixth_monitor_on_multiplex(self):
+        """A multiplex system refuses monitors beyond the usual maximum."""
+        response = self._post_add_monitor(
+            constants.FILESYSTEM_CEPH_MONITOR_MAX,
+            multiplex=True)
+        self.assertEqual(response.status_code, http_client.BAD_REQUEST)
+        self.assertIn("Number of monitors cannot exceed %s" %
+                      constants.FILESYSTEM_CEPH_MONITOR_MAX,
+                      response.json['error_message'])
+
+    def test_post_fail_add_sixth_monitor_on_duplex(self):
+        """Other system modes keep the usual maximum on host-fs add."""
+        response = self._post_add_monitor(
+            constants.FILESYSTEM_CEPH_MONITOR_MAX, multiplex=False)
+        self.assertEqual(response.status_code, http_client.BAD_REQUEST)
+        self.assertIn("Number of monitors cannot exceed %s" %
+                      constants.FILESYSTEM_CEPH_MONITOR_MAX,
                       response.json['error_message'])
 
     @mock.patch('sysinv.common.utils.is_floating_monitor_assigned')
