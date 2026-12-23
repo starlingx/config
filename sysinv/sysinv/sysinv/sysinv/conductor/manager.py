@@ -22774,11 +22774,16 @@ class ConductorManager(service.PeriodicService):
                     raise exception.SysinvException("Could not copy secret to "
                                                 "tigera-operator: %s" % str(e))
 
-            # 1. Create /opt/cni/bin symlink
+            # 1. Create /opt/cni/bin symlink to the legacy directory, unless
+            # /opt/cni/bin already exists. On newer installs it is a real
+            # directory, and 'ln -sf' would create a link inside it.
             try:
-                cutils.execute('mkdir', '-p', '/opt/cni', run_as_root=True)
-                cutils.execute('ln', '-sf', '/var/opt/cni/bin', '/opt/cni/bin',
-                                run_as_root=True)
+                if not os.path.lexists(constants.KUBELET_CNI_BIN_DIR):
+                    cutils.execute('mkdir', '-p', '/opt/cni', run_as_root=True)
+                    cutils.execute('ln', '-s',
+                                   constants.KUBELET_CNI_LEGACY_BIN_DIR,
+                                   constants.KUBELET_CNI_BIN_DIR,
+                                   run_as_root=True)
             except Exception as e:
                 raise exception.SysinvException("Could not create "
                                             "/opt/cni/bin symlink: %s" % str(e))
